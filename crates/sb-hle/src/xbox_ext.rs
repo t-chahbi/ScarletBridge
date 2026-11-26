@@ -18,7 +18,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
@@ -1690,6 +1690,23 @@ impl DsQueueShared {
                 let Some(file) = f.file.lock().clone() else {
                     return E_DSTORAGE_FILE_NOT_OPEN;
                 };
+                // Trace throttlé du flux de lectures console : permet de voir si le chargement de
+                // contenu est encore actif au moment d'un crash aval.
+                {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    let n = N.fetch_add(1, Ordering::Relaxed);
+                    if n < 40 || n.is_multiple_of(200) {
+                        sb_debug!(
+                            DS_CHANNEL,
+                            "readX #{n} file={:#x} off={:#x} src_sz={} dst_sz={} zlib={}",
+                            req.source_or_file,
+                            req.file_offset,
+                            src_size,
+                            dst_size,
+                            u8::from(req.zlib_decompress())
+                        );
+                    }
+                }
                 let mut buf = vec![0u8; src_size];
                 if let Err(e) = file.read_exact_at(&mut buf, req.file_offset) {
                     return if e.kind() == std::io::ErrorKind::UnexpectedEof {
