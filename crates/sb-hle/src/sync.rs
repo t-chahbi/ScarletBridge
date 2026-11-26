@@ -1055,7 +1055,8 @@ pub(crate) extern "win64" fn WaitOnAddress(
         loop {
             // SAFETY: `addr` et `compare_addr` valides sur `size` octets (1/2/4/8).
             let equal = unsafe {
-                std::slice::from_raw_parts(addr, size) == std::slice::from_raw_parts(compare_addr, size)
+                std::slice::from_raw_parts(addr, size)
+                    == std::slice::from_raw_parts(compare_addr, size)
             };
             if !equal {
                 return WIN_TRUE;
