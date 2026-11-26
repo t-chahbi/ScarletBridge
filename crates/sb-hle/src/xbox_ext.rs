@@ -1698,8 +1698,8 @@ impl DsQueueShared {
                     if n < 40 || n.is_multiple_of(200) {
                         sb_debug!(
                             DS_CHANNEL,
-                            "readX #{n} file={:#x} off={:#x} src_sz={} dst_sz={} zlib={}",
-                            req.source_or_file,
+                            "readX #{n} file={} off={:#x} src_sz={} dst_sz={} zlib={}",
+                            f.guest_path,
                             req.file_offset,
                             src_size,
                             dst_size,
