@@ -61,6 +61,25 @@ masqué par le timing.
 3. **Complétion async DirectStorage** (status array `cd66d752-…`) : si la notification de
    fin de lecture est en avance, le jeu poursuit l'init avant le chargement du contenu.
 
+## Vérifications faites depuis
+
+- **Lectures DirectStorage correctes** : trace `readX` → les ~4 000 requêtes viennent **toutes
+  de `G:\shaders.rpf`**, sont du **zlib valide** (`78 da`) et se décompressent exactement en
+  **65 536 octets** (vérifié sur `shaders.rpf` à l'offset tracé). Le chargement de shaders
+  fonctionne.
+- **Le jeu ne lit jamais `data.rpf`/`common.rpf`** (types) avant le crash : la trace ne montre
+  que `shaders.rpf`. Le chargement des types est une **phase de boot ultérieure**.
+- **Le worker fautif fait le « commit » de la session de cache de shaders**
+  (`0x1423cf0d0` : flush/teardown, appels `0x142483f40`/`0x140c9e5e0`/`0x145eb2a00`) et
+  hashe une ressource dont le **type est NULL** (registre vide).
+
+**Conclusion affinée** : l'ordre de boot du jeu est `shaders → commit du cache de shaders →
+chargement des types (data.rpf) → init des effets`. Le **commit du cache référence des types
+avant leur chargement** — un ordre normalement masqué par le timing (le chargement des types
+précède le commit sur vraie console). Piste restante : trouver ce qui déclenche/retarde le
+chargement des types (`data.rpf`) — probablement une tâche async du job system ou un signal de
+complétion DirectStorage.
+
 ## Outils mis en place
 
 - Projet Ghidra headless : `/tmp/opencode/ghidra_proj/SB` (binaire importé, `-noanalysis`).
