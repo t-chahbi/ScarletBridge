@@ -1,0 +1,74 @@
+# Chaîne de boot GTA6 (1.0.2.1) — état et bloqueur courant
+
+Suivi du `./target/release/scarletbridge run game_scarlett_master.exe`. Objectif : lancer le titre.
+
+## Progression atteinte
+
+Le titre passe proprement :
+1. Chargement PE32+ + TEB/PEB + TLS + IAT.
+2. `D3D12CreateDevice` → device console (vtable 0..43 PC + extensions 44+).
+3. Ouverture de **tous les `.rpf`** via DirectStorage (`appdata0`, `common`, `data`, `shaders`,
+   `anim`, `levels`, `navmeshes`, `packs`, `textures`, `audio`, `script`) — aucune erreur.
+4. Création de command queues (slot 48), command lists (slot 73), PSO (slots 62/67/86),
+   root signatures, ressources placées (slot 133), CV/SRV (slot 70), heaps.
+5. **Compilation des 29 compute FSPX** de `amd_fidelityfx_upscaler_xbox.dll`
+   (slot 67 `DeserializeComputePipelineStateX`) — repli « non natif » quand la traduction
+   RDNA2→SPIR-V échoue (ressources non résolues, `image_sample_l`/`image_gather4_lz`).
+6. ~28 threads workers créés `CREATE_SUSPENDED` (entrée `0x142215ea0`).
+
+## Bloqueur : SIGSEGV à `0x140b5a5f8` (t≈2.28 s)
+
+`0x140b5a5d0` est un **hash + lookup `std::unordered_map`** (constante cityhash libc++
+`0x9DDFEA08EB382D69`). Première instruction :
+
+```c
+lVar16 = *(longlong *)(*param_1 + 0x68);   // param_1[0] == NULL → lecture 0x68 → faute
+```
+
+La clé `param_1` = `{object*, object2*, u16, u16, u8, u8, u8, 0x1c04, 0}`. Le champ `[0]`
+(l'objet) est **NULL** parce que le lookup dans le **registre de types global `0x149dd6ef0`**
+renvoie NULL :
+
+```c
+object = registry[0xc78][ (u32_registry[0xc68][name_index] >> 0xf) & 0x1ff ];
+```
+
+- Tableau de **noms** `[0xc68]` : **rempli** (connu à la compilation).
+- Tableau d'**objets** `[0xc78]` : **vide** (objets non chargés au runtime).
+
+Deux déclencheurs :
+
+| Chemin | Garde | Conséquence |
+|---|---|---|
+| Init statique `0x145e50f40` (4 types → globals `0x149dd6f00..f18`), thread principal | `__try/__except` `0x1456a1e5a` → `EXCEPTION_EXECUTE_HANDLER` | toléré (fautes 2×) |
+| Tâche du pool workers (`0x142215ea0` → `0x140032764` → hash) | **aucune** | crash |
+
+### Diagnostic
+
+Le registre de types est vide car les **types/effets ne sont pas chargés** au moment où le
+système d'effets les consulte. Les lectures DirectStorage **réussissent** (aucune erreur zlib/
+handle/BCPack dans le log), donc ce n'est pas un échec de lecture d'archive visible. Le thread
+principal tolère le NULL (par design, `__try`), le worker non — un chemin du jeu normalement
+masqué par le timing.
+
+### Pistes restantes (par ordre de probabilité)
+
+1. **Vérifier l'exactitude des données DirectStorage** (pas seulement l'absence d'erreur) :
+   dumper une lecture (`file.read_exact_at(offset, size)`) et la comparer au `.rpf` brut.
+   Un offset/une décompression console faux ferait échouer le parse RPF → types non chargés.
+2. **Tracer la fonction d'enregistrement des types** (écriture `registry[0xc78][idx]`) pour
+   voir si elle est atteinte et pourquoi elle ne peuple pas.
+3. **Complétion async DirectStorage** (status array `cd66d752-…`) : si la notification de
+   fin de lecture est en avance, le jeu poursuit l'init avant le chargement du contenu.
+
+## Outils mis en place
+
+- Projet Ghidra headless : `/tmp/opencode/ghidra_proj/SB` (binaire importé, `-noanalysis`).
+- Script `DecompileAt.java` (décompilation ciblée), `scan_vtable.py`, `scan_xref.py`,
+  `pe_pdata.py` (`.pdata`/UNWIND), `scan_disp.py`.
+- Dépôts de référence clonés : `xcl` (ivall/xcl), `LONDBackup` (données/analyse Leonida).
+
+## Références externes (même package 1.0.2.1)
+
+- `LONDBackup/docs/*` : formats RPF9/FSSM/FSPX, shaders, PSO, boot (non exécuté côté Leonida).
+- `xcl` : compatibilité Windows (titres retail jouables) ; formats console mesurés.
