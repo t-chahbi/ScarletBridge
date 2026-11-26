@@ -80,11 +80,24 @@ précède le commit sur vraie console). Piste restante : trouver ce qui déclenc
 chargement des types (`data.rpf`) — probablement une tâche async du job system ou un signal de
 complétion DirectStorage.
 
+## Confirmation finale (trace des soumissions + tolérance NULL)
+
+- **Trace `enqueueX`** (soumissions DirectStorage) : les 60 lignes échantillonnées sont **toutes
+  `G:\shaders.rpf`** — le jeu **n'enfile jamais** `data.rpf`. Le chargement des types n'est pas
+  seulement retardé, il **n'est jamais amorcé** avant le crash.
+- **`SB_TOLERATE_NULL=1`** (saut des accès NULL non gérés) : le boot avance (14 accès sautés,
+  puis 22 dans un autre run) mais **re-plante sur un pointeur NULL dérivé** (`0x1100`, `mov
+  rcx,[rcx]`) : sauter les accès NULL ne suffit pas, le jeu **utilise** le type comme pointeur.
+  → **Le registre de types doit réellement être peuplé** ; aucune tolérance de faute ne remplace
+  le chargement.
+
 ## Outils mis en place
 
 - Projet Ghidra headless : `/tmp/opencode/ghidra_proj/SB` (binaire importé, `-noanalysis`).
-- Script `DecompileAt.java` (décompilation ciblée), `scan_vtable.py`, `scan_xref.py`,
+- Script `DecompileAt.java` (décompilation ciblée), `scan_vtable.py` (disp8+disp32), `scan_xref.py`,
   `pe_pdata.py` (`.pdata`/UNWIND), `scan_disp.py`.
+- Traceur de points d'arrêt invités : `SB_BREAKPOINTS=0xADDR,...` (one-shot `int3` + backtrace).
+- Traces HLE : `readX`/`enqueueX` (DirectStorage), `SB_TRACE_SEH`, `SB_TOLERATE_NULL`.
 - Dépôts de référence clonés : `xcl` (ivall/xcl), `LONDBackup` (données/analyse Leonida).
 
 ## Références externes (même package 1.0.2.1)
