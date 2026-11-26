@@ -1045,26 +1045,44 @@ pub(crate) extern "win64" fn WaitOnAddress(
             return WIN_FALSE;
         }
         let bucket = futex_bucket(addr as usize);
+        let deadline = (timeout_ms != INFINITE)
+            .then(|| std::time::Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
         let mut guard = bucket.mu.lock();
-        // SAFETY: `addr` et `compare_addr` valides sur `size` octets (1/2/4/8).
-        let equal = unsafe {
-            std::slice::from_raw_parts(addr, size) == std::slice::from_raw_parts(compare_addr, size)
-        };
-        if !equal {
-            return WIN_TRUE;
-        }
-        if timeout_ms == INFINITE {
-            bucket.cv.wait(&mut guard);
-            WIN_TRUE
-        } else {
-            let res = bucket
-                .cv
-                .wait_for(&mut guard, Duration::from_millis(u64::from(timeout_ms)));
-            if res.timed_out() {
-                set_last_error(ERROR_TIMEOUT);
-                WIN_FALSE
-            } else {
-                WIN_TRUE
+        // Boucle sur le prédicat : un réveil peut être intempestif ou destiné à un autre thread du
+        // même bucket (256 adresses par bucket). Windows garantit que `WaitOnAddress` ne retourne
+        // que lorsque `*addr` a réellement changé (ou sur timeout) ; sans re-vérifier, un réveil
+        // croisé ferait sortir le thread en avance.
+        loop {
+            // SAFETY: `addr` et `compare_addr` valides sur `size` octets (1/2/4/8).
+            let equal = unsafe {
+                std::slice::from_raw_parts(addr, size) == std::slice::from_raw_parts(compare_addr, size)
+            };
+            if !equal {
+                return WIN_TRUE;
+            }
+            match deadline {
+                None => {
+                    bucket.cv.wait(&mut guard);
+                }
+                Some(d) => {
+                    let now = std::time::Instant::now();
+                    if now >= d {
+                        set_last_error(ERROR_TIMEOUT);
+                        return WIN_FALSE;
+                    }
+                    if bucket.cv.wait_for(&mut guard, d - now).timed_out() {
+                        // Dernière re-vérification avant de déclarer le timeout.
+                        let equal = unsafe {
+                            std::slice::from_raw_parts(addr, size)
+                                == std::slice::from_raw_parts(compare_addr, size)
+                        };
+                        if !equal {
+                            return WIN_TRUE;
+                        }
+                        set_last_error(ERROR_TIMEOUT);
+                        return WIN_FALSE;
+                    }
+                }
             }
         }
     })
