@@ -379,6 +379,9 @@ fn cmd_run(opts: RunOptions) -> Result<()> {
         .load_executable(&exe_path)
         .with_context(|| format!("échec de chargement PE32+ de {}", exe_path.display()))?;
 
+    // 3bis. Points d'arrêt invités de diagnostic (`SB_BREAKPOINTS=0xADDR,...`).
+    sb_loader::trampoline::install_breakpoints_from_env();
+
     if opts.dry_run {
         println!(
             "=== ScarletBridge Standalone (dry-run) ===\n  Module   : {}\n  Base     : {:#x}..{:#x}\n  Entry    : {:#x}\n  Imports  : HLE={}, DLL invitées={}, trampolines JIT={}",

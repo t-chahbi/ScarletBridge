@@ -21,4 +21,5 @@ pub use pe_loader::{
 pub use teb::{
     Peb, Teb, describe_current_teb, get_teb_tls_slot, gs_base, init_thread_teb, last_error,
     process_heap_handle, read_process_memory, set_last_error, set_teb_tls_slot,
+    update_teb_stack_for_rsp,
 };

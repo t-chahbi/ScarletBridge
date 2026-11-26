@@ -287,6 +287,83 @@ pub fn peek_memory(addr: usize, len: usize) -> Vec<u8> {
     buf
 }
 
+// ==================== Points d'arrêt invités (trace `SB_BREAKPOINTS`) ====================
+
+use std::collections::HashMap;
+
+/// Octets d'origine des points d'arrêt `int3` installés (adresse → octet remplacé).
+static BREAKPOINTS: OnceLock<Mutex<HashMap<usize, u8>>> = OnceLock::new();
+
+fn breakpoints() -> &'static Mutex<HashMap<usize, u8>> {
+    BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Rend la page contenant `addr` brièvement RWX, applique `f`, puis restaure RX.
+fn with_page_rwx<T>(addr: usize, f: impl FnOnce() -> T) -> Option<T> {
+    let page = addr & !0xFFF;
+    // SAFETY: la page appartient à l'image PE mappée du processus.
+    unsafe {
+        if libc::mprotect(
+            page as *mut libc::c_void,
+            0x1000,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+        ) != 0
+        {
+            return None;
+        }
+    }
+    let r = f();
+    // SAFETY: restauration des permissions d'exécution lecture seule.
+    unsafe {
+        libc::mprotect(
+            page as *mut libc::c_void,
+            0x1000,
+            libc::PROT_READ | libc::PROT_EXEC,
+        );
+    }
+    Some(r)
+}
+
+/// Installe un point d'arrêt `int3` one-shot à `addr` (l'octet d'origine est mémorisé).
+pub fn install_breakpoint(addr: usize) -> bool {
+    let Some(()) = with_page_rwx(addr, || {
+        // SAFETY: `addr` mappé et brièvement RWX.
+        let orig = unsafe { *(addr as *const u8) };
+        unsafe { *(addr as *mut u8) = 0xCC };
+        breakpoints().lock().insert(addr, orig);
+    }) else {
+        return false;
+    };
+    true
+}
+
+/// Consomme le point d'arrêt à `addr` (retourne l'octet d'origine, one-shot).
+pub fn take_breakpoint(addr: usize) -> Option<u8> {
+    breakpoints().lock().remove(&addr)
+}
+
+/// Restaure l'octet d'origine à `addr` (après `take_breakpoint`).
+pub fn restore_breakpoint(addr: usize, orig: u8) {
+    with_page_rwx(addr, || {
+        // SAFETY: `addr` mappé et brièvement RWX.
+        unsafe { *(addr as *mut u8) = orig };
+    });
+}
+
+/// Installe les points d'arrêt de `SB_BREAKPOINTS=0xADDR1,0xADDR2,...`.
+pub fn install_breakpoints_from_env() {
+    let Ok(v) = std::env::var("SB_BREAKPOINTS") else {
+        return;
+    };
+    for t in v.split(',') {
+        if let Ok(addr) = usize::from_str_radix(t.trim().trim_start_matches("0x"), 16)
+            && install_breakpoint(addr)
+        {
+            sb_info!("trace", "point d'arrêt installé à {addr:#018x}");
+        }
+    }
+}
+
 /// Aperçu textuel (ASCII ou UTF-16LE imprimable, au moins 3 caractères) de la mémoire à `addr`.
 fn text_preview(addr: usize) -> Option<(u8, String)> {
     let mut buf = [0u8; PREVIEW_BYTES * 2];

@@ -105,11 +105,54 @@ extern "C" fn fault_handler(
         }
     }
 
+    // Point d'arrêt invité (`SB_BREAKPOINTS`) : un `int3` posé par le traceur. On restaure l'octet
+    // d'origine, on journalise la pile invoquante, puis on reprend à l'adresse d'origine (le point
+    // d'arrêt est consommé : one-shot).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if sig == libc::SIGTRAP
+        && rip > 0
+        && let Some(orig) = crate::trampoline::take_breakpoint(rip - 1)
+    {
+        let bp = rip - 1;
+        crate::trampoline::restore_breakpoint(bp, orig);
+        let loc = module_manager()
+            .describe_address(bp)
+            .unwrap_or_else(|| "<hors image>".to_string());
+        let mut msg = format!("\n[SB][trace] point d'arrêt {bp:#018x} ({loc}) rsp={rsp:#018x} :\n");
+        let ctx = crate::unwind::Context {
+            rip: bp as u64,
+            rsp: rsp as u64,
+            ..crate::unwind::Context::default()
+        };
+        // SAFETY: pile du thread courant ; le parcours s'arrête hors des images PE.
+        let frames = unsafe { crate::unwind::guest_backtrace(ctx, 20) };
+        for (i, pc) in frames.iter().enumerate() {
+            let l = module_manager()
+                .describe_address(*pc)
+                .unwrap_or_else(|| "?".to_string());
+            msg.push_str(&format!("  #{i:<2} {pc:#018x}  {l}\n"));
+        }
+        let _ = std::io::stderr().write_all(msg.as_bytes());
+        let _ = std::io::stderr().flush();
+        // Reprend à l'adresse d'origine (ré-exécute l'instruction remplacée).
+        let uc = unsafe { &mut *(ucontext as *mut libc::ucontext_t) };
+        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = bp as i64;
+        return;
+    }
+
     // Faute dans du code invité : exception SEH (EXCEPTION_RECORD + CONTEXT) dispatchée sur la
     // pile invitée ; le rapport ci-dessous n'est produit que si personne ne la gère.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if !ucontext.is_null() && try_redirect_to_seh(sig, info, ucontext, rip, rsp, fault_addr) {
-        return;
+    {
+        // Le titre peut basculer le thread principal sur sa propre pile (switch maison) : on
+        // resynchronise `TEB.StackBase`/`StackLimit` avant la reprise, pour que le `__chkstk`
+        // invité sonde la bonne pile et non l'ancienne.
+        if !ucontext.is_null() {
+            crate::teb::update_teb_stack_for_rsp(rsp);
+        }
+        if try_redirect_to_seh(sig, info, ucontext, rip, rsp, fault_addr) {
+            return;
+        }
     }
 
     // SAFETY: rétablit l'action par défaut (équivalent de `SA_RESETHAND`) : une faute dans le

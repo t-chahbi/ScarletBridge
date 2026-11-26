@@ -256,6 +256,55 @@ pub fn read_process_memory(_addr: usize, _len: usize) -> Option<Vec<u8>> {
     None
 }
 
+/// Corrige `TEB.StackBase`/`StackLimit` quand `rsp` ne tombe plus dans les bornes actuelles.
+///
+/// Le titre alloue ses propres piles (ex. 256 Kio via `xmem`) et y bascule le thread principal par
+/// un switch de contexte maison (non observable par un appel HLE). Le `TEB` continue alors de
+/// décrire l'ancienne pile ; le `__chkstk` invité lit `gs:0x10` (StackLimit périmé) et sonde la
+/// mauvaise pile → SIGSEGV. On resynchronise donc les bornes sur la région `mmap` qui contient
+/// réellement `rsp`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn update_teb_stack_for_rsp(rsp: usize) {
+    let Some(gs) = gs_base() else { return };
+    if gs == 0 {
+        return;
+    }
+    // SAFETY: `gs` est la base du TEB courant (init_thread_teb), ses champs scalaires sont lisibles.
+    let (cur_limit, cur_base) = unsafe {
+        (
+            *((gs + 0x10) as *const usize),
+            *((gs + 0x08) as *const usize),
+        )
+    };
+    if rsp >= cur_limit && rsp < cur_base {
+        return;
+    }
+    // Cherche la région `mmap` contenant `rsp`.
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return;
+    };
+    for line in maps.lines() {
+        let Some((range, _rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some((s, e)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+        else {
+            continue;
+        };
+        if rsp >= start && rsp < end {
+            // SAFETY: écriture des bornes de pile du TEB courant (mémoire hôte allouée).
+            unsafe {
+                *((gs + 0x08) as *mut usize) = end & !0xFFF;
+                *((gs + 0x10) as *mut usize) = start & !0xFFF;
+            }
+            return;
+        }
+    }
+}
+
 thread_local! {
     static CURRENT_TEB: RefCell<Option<ThreadTeb>> = const { RefCell::new(None) };
 }
