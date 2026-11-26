@@ -18,7 +18,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
@@ -1924,12 +1924,42 @@ extern "win64" fn ds_queue_qi(
     )
 }
 
+/// Adresse de retour invitée du dernier `EnqueueRequest` (capturée par le wrapper naked).
+static ENQ_RET: AtomicUsize = AtomicUsize::new(0);
+
+/// Wrapper `naked` : capture `[rsp]` (adresse de retour invitée) puis saute à l'implémentation.
+#[unsafe(naked)]
 extern "win64" fn ds_queue_enqueue_request(this: *mut DsQueueObject, req: *const DStorageRequest) {
+    core::arch::naked_asm!(
+        "mov r10, [rsp]",
+        "lea r11, [rip + {g}]",
+        "mov [r11], r10",
+        "jmp {inner}",
+        g = sym ENQ_RET,
+        inner = sym ds_queue_enqueue_request_inner,
+    )
+}
+
+extern "win64" fn ds_queue_enqueue_request_inner(
+    this: *mut DsQueueObject,
+    req: *const DStorageRequest,
+) {
     ffi_guard!(DS_CHANNEL, "IDStorageQueue::EnqueueRequest", (), {
         let Some(q) = ds_queue(this) else { return };
         if req.is_null() {
             q.shared.record_failure(E_INVALIDARG, 0, None);
             return;
+        }
+        {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 40 || n.is_multiple_of(200) {
+                let ret = ENQ_RET.load(Ordering::Relaxed);
+                let loc = sb_loader::module_manager()
+                    .describe_address(ret)
+                    .unwrap_or_else(|| "<hors image>".to_string());
+                sb_debug!(DS_CHANNEL, "EnqueueRequest #{n} depuis {loc}");
+            }
         }
         if q.shared.is_console {
             // SAFETY: `req` non-nul (structure console `DSTORAGE_REQUEST` de 72 octets).
@@ -1963,6 +1993,26 @@ extern "win64" fn ds_queue_enqueue_request(this: *mut DsQueueObject, req: *const
         }
         // SAFETY: `req` non-nul (copie de 104 octets).
         let r = unsafe { ptr::read_unaligned(req) };
+        // Trace : lecture soumise via une file PC (non console). Si le titre passe par là pour
+        // les archives autres que shaders.rpf, la disposition console `{Offset, Size, File}` de
+        // `source` casserait la nôtre (`{File, Offset, Size}`) → lecture invalide silencieuse.
+        {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 40 || n.is_multiple_of(200) {
+                let f = ds_file_from_ptr(r.source[0] as usize);
+                let path = f
+                    .map(|f| f.guest_path.as_str())
+                    .unwrap_or("<pas un fichier>");
+                sb_debug!(
+                    DS_CHANNEL,
+                    "enqueuePC #{n} source=[{:#x} {:#x} {:#x}] file={path}",
+                    r.source[0],
+                    r.source[1],
+                    r.source[2]
+                );
+            }
+        }
         let name = if r.name == 0 {
             String::new()
         } else {
@@ -2262,10 +2312,11 @@ fn spawn_dstorage_queue(out: *mut *mut c_void, d: DStorageQueueDesc, is_console:
     write_out(out, Box::into_raw(q).cast());
     sb_debug!(
         DS_CHANNEL,
-        "CreateQueue(source={}, capacity={}, priority={}) -> S_OK",
+        "CreateQueue(source={}, capacity={}, priority={}, console={}) -> S_OK",
         d.source_type,
         d.capacity,
-        d.priority
+        d.priority,
+        is_console
     );
     S_OK
 }
@@ -2358,13 +2409,44 @@ fn resolve_guest_path(factory: &DsFactoryObject, guest: &str) -> Result<PathBuf,
     }
 }
 
+/// Adresse de retour invitée du dernier `OpenFile` (capturée par le wrapper naked).
+static OPENFILE_RET: AtomicUsize = AtomicUsize::new(0);
+
+/// Wrapper `naked` : capture `[rsp]` (adresse de retour invitée) puis saute à l'implémentation.
+#[unsafe(naked)]
 extern "win64" fn ds_factory_open_file(
     this: *mut DsFactoryObject,
     path: *const u16,
     riid: *const Guid,
     out: *mut *mut c_void,
 ) -> HResult {
+    core::arch::naked_asm!(
+        "mov r10, [rsp]",
+        "lea r11, [rip + {g}]",
+        "mov [r11], r10",
+        "jmp {inner}",
+        g = sym OPENFILE_RET,
+        inner = sym ds_factory_open_file_inner,
+    )
+}
+
+extern "win64" fn ds_factory_open_file_inner(
+    this: *mut DsFactoryObject,
+    path: *const u16,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
     ffi_guard!(DS_CHANNEL, "IDStorageFactory::OpenFile", E_UNEXPECTED, {
+        {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 12 {
+                let ret = OPENFILE_RET.load(Ordering::Relaxed);
+                let loc = sb_loader::module_manager()
+                    .describe_address(ret)
+                    .unwrap_or_else(|| "<hors image>".to_string());
+                sb_info!(DS_CHANNEL, "OpenFile depuis {loc} (ret={ret:#x})");
+            }
+        }
         write_out(out, ptr::null_mut());
         let Some(factory) = ds_factory(this) else {
             return E_INVALIDARG;
