@@ -1942,6 +1942,22 @@ extern "win64" fn ds_queue_enqueue_request(this: *mut DsQueueObject, req: *const
                     .to_string_lossy()
                     .into_owned()
             };
+            // Trace throttlé des soumissions : permet de voir si le titre enfile (sans soumettre)
+            // des lectures d'un autre `.rpf` (types) avant un crash aval.
+            {
+                static N: AtomicU64 = AtomicU64::new(0);
+                let n = N.fetch_add(1, Ordering::Relaxed);
+                if n < 40 || n.is_multiple_of(200) {
+                    let f = ds_file_from_ptr(r.source_or_file);
+                    let path = f.map(|f| f.guest_path.as_str()).unwrap_or("?");
+                    sb_debug!(
+                        DS_CHANNEL,
+                        "enqueueX #{n} file={path} off={:#x} src_sz={}",
+                        r.file_offset,
+                        r.source_size
+                    );
+                }
+            }
             q.shared.enqueue(DsCommand::RequestX { req: r, name });
             return;
         }
