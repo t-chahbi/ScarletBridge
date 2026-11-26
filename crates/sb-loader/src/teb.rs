@@ -260,6 +260,34 @@ thread_local! {
     static CURRENT_TEB: RefCell<Option<ThreadTeb>> = const { RefCell::new(None) };
 }
 
+/// Bornes réelles `[low, high)` de la pile du thread Linux courant, via
+/// `pthread_getattr_np` + `pthread_attr_getstack`. Retombe sur une estimation conservatrice si
+/// l'API échoue (pile non pthread, sandbox, etc.).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn host_stack_bounds(approx_sp: usize) -> (usize, usize) {
+    // SAFETY: `pthread_getattr_np` remplit un attribut que l'on détruit après lecture ;
+    // `pthread_attr_getstack` écrit `addr`/`size` sans les déréférencer.
+    unsafe {
+        let mut attr: libc::pthread_attr_t = core::mem::zeroed();
+        if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) == 0 {
+            let mut addr: *mut libc::c_void = core::ptr::null_mut();
+            let mut size: libc::size_t = 0;
+            let rc = libc::pthread_attr_getstack(&attr, &mut addr, &mut size);
+            libc::pthread_attr_destroy(&mut attr);
+            if rc == 0 && !addr.is_null() && size > 0 {
+                return (addr as usize, addr as usize + size);
+            }
+            return (approx_sp.saturating_sub(0x80_0000), approx_sp + 0x40000);
+        }
+    }
+    (approx_sp.saturating_sub(0x80_0000), approx_sp + 0x40000)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn host_stack_bounds(approx_sp: usize) -> (usize, usize) {
+    (approx_sp.saturating_sub(0x80_0000), approx_sp + 0x40000)
+}
+
 /// Initialise le `TEB` Windows pour le thread Linux courant et configure `GS` via `arch_prctl`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn init_thread_teb(image_base: usize) -> Result<*mut Teb, std::io::Error> {
@@ -271,8 +299,13 @@ pub fn init_thread_teb(image_base: usize) -> Result<*mut Teb, std::io::Error> {
 
     let stack_probe = 0usize;
     let approx_sp = (&raw const stack_probe) as usize;
-    let stack_base = (approx_sp + 0x40000) & !0xFFF;
-    let stack_limit = approx_sp.saturating_sub(0x80_0000) & !0xFFF;
+    // Bornes réelles `[low, high)` de la pile du thread hôte (croissance vers le bas :
+    // `low` = bas, `high` = haut). L'ancienne heuristique `sp - 8 MiB` pouvait placer
+    // `TEB.StackLimit` sous le mapping réel (ou au-dessus de SP quand le thread avait déjà
+    // consommé de la pile), et faire écrire `__chkstk` dans une page non mappée.
+    let (low, high) = host_stack_bounds(approx_sp);
+    let stack_base = high & !0xFFF;
+    let stack_limit = low & !0xFFF;
     // SAFETY: appels POSIX sans précondition.
     let pid = unsafe { libc::getpid() } as usize;
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as usize;
