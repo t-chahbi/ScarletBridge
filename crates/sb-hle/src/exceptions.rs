@@ -1376,10 +1376,96 @@ pub(crate) unsafe extern "win64" fn signal_dispatch(rec: *mut u8, ctx: *mut Cont
             if dispatch_exception(rec, ctx) {
                 restore_context(&*ctx);
             }
+            // Diagnostic `SB_TOLERATE_NULL=1` : un accès NULL non géré (lecture < 0x1000) est une
+            // référence à un objet/type pas encore chargé. On saute l'instruction fautive pour
+            // observer jusqu'où le boot progresse (et si le chargement des types finit par arriver).
+            static TOL: once_cell_bool::LazyBool = once_cell_bool::LazyBool::new();
+            if TOL.get()
+                && (*rec).exception_code == STATUS_ACCESS_VIOLATION
+                && (*rec).number_parameters >= 2
+                && (*rec).exception_information[0] == 0
+                && (*rec).exception_information[1] < 0x1000
+                && let Some(len) = instr_len((*ctx).rip as usize)
+            {
+                sb_warn!(
+                    CHANNEL,
+                    "accès NULL toléré à {:#x} : +{len} octets",
+                    (*ctx).rip
+                );
+                (*ctx).rip = (*ctx).rip.wrapping_add(len as u64);
+                restore_context(&*ctx);
+            }
             run_top_level_filter(rec, ctx);
         }
         false
     })
+}
+
+/// Petit module pour un booléen d'environnement paresseux.
+mod once_cell_bool {
+    use std::sync::OnceLock;
+    pub struct LazyBool(OnceLock<bool>);
+    impl LazyBool {
+        pub const fn new() -> Self {
+            Self(OnceLock::new())
+        }
+        pub fn get(&self) -> bool {
+            *self
+                .0
+                .get_or_init(|| std::env::var_os("SB_TOLERATE_NULL").is_some_and(|v| v != "0"))
+        }
+    }
+}
+
+/// Longueur d'une instruction de chargement/comparaison x86-64 courante (`mov 8b`, `lea 8d`,
+/// `test 85`, `cmp 83`/`39`/`3b`, `call/jmp/push ff`). `None` si non reconnue.
+fn instr_len(rip: usize) -> Option<usize> {
+    let b = sb_loader::trampoline::peek_memory(rip, 15);
+    let mut i = 0usize;
+    while i < b.len() && matches!(b[i], 0x66 | 0x67 | 0xF2 | 0xF3) {
+        i += 1;
+    }
+    if i < b.len() && b[i] & 0xF0 == 0x40 {
+        i += 1;
+    }
+    if i >= b.len() {
+        return None;
+    }
+    let op = b[i];
+    i += 1;
+    if !matches!(
+        op,
+        0x8B | 0x8D | 0x89 | 0x83 | 0x85 | 0x03 | 0x01 | 0x39 | 0x3B | 0xFF | 0x8F | 0x0F
+    ) {
+        return None;
+    }
+    if i >= b.len() {
+        return None;
+    }
+    let modrm = b[i];
+    i += 1;
+    let mod_ = modrm >> 6;
+    let rm = modrm & 7;
+    if rm == 4 && mod_ != 3 {
+        if i >= b.len() {
+            return None;
+        }
+        let sib = b[i];
+        i += 1;
+        if mod_ == 0 && (sib & 7) == 5 {
+            i += 4;
+        }
+    }
+    match mod_ {
+        1 => i += 1,
+        2 => i += 4,
+        0 if rm == 5 => i += 4,
+        _ => {}
+    }
+    if op == 0x83 {
+        i += 1;
+    }
+    Some(i)
 }
 
 #[cfg(test)]
