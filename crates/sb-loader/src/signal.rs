@@ -144,14 +144,29 @@ extern "C" fn fault_handler(
     // pile invitée ; le rapport ci-dessous n'est produit que si personne ne la gère.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        // Le titre peut basculer le thread principal sur sa propre pile (switch maison) : on
-        // resynchronise `TEB.StackBase`/`StackLimit` avant la reprise, pour que le `__chkstk`
-        // invité sonde la bonne pile et non l'ancienne.
         if !ucontext.is_null() {
+            // Le titre peut basculer le thread principal sur sa propre pile (switch maison) : on
+            // resynchronise `TEB.StackBase`/`StackLimit` avant la reprise, pour que le `__chkstk`
+            // invité sonde la bonne pile et non l'ancienne.
             crate::teb::update_teb_stack_for_rsp(rsp);
-        }
-        if try_redirect_to_seh(sig, info, ucontext, rip, rsp, fault_addr) {
-            return;
+            // Sonde `__chkstk` sur une pile commutée : l'écriture a eu lieu sous l'ancien
+            // StackLimit. On reprend à la relecture de `gs:0x10` (`65 4c 8b 1c 25` = `mov r11,
+            // gs:0x10`) pour que la boucle de probe saute (la nouvelle pile est déjà mappée).
+            if sig == libc::SIGSEGV {
+                for back in 8..0x40usize {
+                    let addr = rip - back;
+                    if crate::trampoline::peek_memory(addr, 5).as_slice()
+                        == [0x65, 0x4c, 0x8b, 0x1c, 0x25]
+                    {
+                        let uc = unsafe { &mut *(ucontext as *mut libc::ucontext_t) };
+                        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = addr as i64;
+                        return;
+                    }
+                }
+            }
+            if try_redirect_to_seh(sig, info, ucontext, rip, rsp, fault_addr) {
+                return;
+            }
         }
     }
 

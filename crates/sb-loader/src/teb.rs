@@ -264,10 +264,10 @@ pub fn read_process_memory(_addr: usize, _len: usize) -> Option<Vec<u8>> {
 /// mauvaise pile → SIGSEGV. On resynchronise donc les bornes sur la région `mmap` qui contient
 /// réellement `rsp`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub fn update_teb_stack_for_rsp(rsp: usize) {
-    let Some(gs) = gs_base() else { return };
+pub fn update_teb_stack_for_rsp(rsp: usize) -> bool {
+    let Some(gs) = gs_base() else { return false };
     if gs == 0 {
-        return;
+        return false;
     }
     // SAFETY: `gs` est la base du TEB courant (init_thread_teb), ses champs scalaires sont lisibles.
     let (cur_limit, cur_base) = unsafe {
@@ -277,11 +277,11 @@ pub fn update_teb_stack_for_rsp(rsp: usize) {
         )
     };
     if rsp >= cur_limit && rsp < cur_base {
-        return;
+        return false;
     }
     // Cherche la région `mmap` contenant `rsp`.
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
-        return;
+        return false;
     };
     for line in maps.lines() {
         let Some((range, _rest)) = line.split_once(' ') else {
@@ -300,9 +300,10 @@ pub fn update_teb_stack_for_rsp(rsp: usize) {
                 *((gs + 0x08) as *mut usize) = end & !0xFFF;
                 *((gs + 0x10) as *mut usize) = start & !0xFFF;
             }
-            return;
+            return true;
         }
     }
+    false
 }
 
 thread_local! {
