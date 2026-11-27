@@ -2737,6 +2737,7 @@ extern "win64" fn getaddrinfo(
     ffi_guard!(CH, "getaddrinfo", WSAEFAULT as i32, {
         // SAFETY: chaînes C ou nul.
         let (n, s) = unsafe { (cstr_arg(node), cstr_arg(service)) };
+        sb_debug!(CH, "getaddrinfo({n:?}, {s:?})");
         getaddrinfo_impl(n, s, hints, res, false)
     })
 }

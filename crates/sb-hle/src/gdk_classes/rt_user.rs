@@ -12,16 +12,16 @@
 
 use core::ffi::c_void;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
-use sb_common::abi::{HResult, WinBool, E_FAIL, E_INVALIDARG, S_OK};
+use sb_common::abi::{E_FAIL, E_INVALIDARG, HResult, S_OK, WinBool};
 use sb_common::{ffi_guard, sb_debug, sb_info};
 
 use super::ClassDef;
 use crate::com::{
-    com_add_ref, com_query_interface_list, com_release, vslot, ComHeader, Guid, VtblSlot,
+    ComHeader, Guid, VtblSlot, com_add_ref, com_query_interface_list, com_release, vslot,
 };
 use crate::gdk_xs::XAsyncBlock;
 
@@ -233,6 +233,9 @@ const _: () = assert!(core::mem::offset_of!(XUserGetTokenAndSignatureData, signa
 /// Jeton XSTS factice livré hors ligne : structure JWT valide (en-tête + charge utile + signature)
 /// avec le `xuid` et le `gamertag` du joueur fictif, pour franchir la validation locale du titre.
 const FAKE_XBL_TOKEN: &[u8] = b"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsIng1dCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAifQ.eyJJc3N1ZUluc3RhbnQiOiIyMDI1LTAxLTAxVDAwOjAwOjAwWiIsIk5vdEFmdGVyIjoiMjAzMC0wMS0wMVQwMDowMDowMFoiLCJUb2tlbiI6ImZha2UiLCJEaXNwbGF5Q2xhaW1zIjp7Inh1aSI6W3sidWhzIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCJ9XX0sInh1aWQiOiIyNTMzMjc0NzkwMzk1OTA1IiwiZ3QiOiJQbGF5ZXIifQ.ZmFrZXNpZw";
+
+/// Signature factice associée au jeton (l'en-tête `Signature` des requêtes ROS).
+const FAKE_XBL_SIGNATURE: &[u8] = b"ZmFrZXNpZw";
 
 /// Jetons factices par bloc asynchrone (consommés à l'appel `...Result`).
 fn token_store() -> &'static Mutex<HashMap<usize, Vec<u8>>> {
@@ -682,15 +685,15 @@ extern "win64" fn user_token_result_size(
             .map_or(0, Vec::len);
         write_out(
             out,
-            core::mem::size_of::<XUserGetTokenAndSignatureData>() + len,
+            core::mem::size_of::<XUserGetTokenAndSignatureData>() + len + FAKE_XBL_SIGNATURE.len(),
         );
         S_OK
     })
 }
 
 /// `XUserGetTokenAndSignature[Utf16]Result` : place la structure
-/// `XUserGetTokenAndSignatureData` en tête du tampon, le jeton factice juste après, et renvoie le
-/// pointeur de structure via le double pointeur `ptr_to_buffer`.
+/// `XUserGetTokenAndSignatureData` en tête du tampon, le jeton factice puis sa signature juste
+/// après, et renvoie le pointeur de structure via le double pointeur `ptr_to_buffer`.
 extern "win64" fn user_token_result(
     _this: *mut c_void,
     block: *mut XAsyncBlock,
@@ -713,25 +716,29 @@ extern "win64" fn user_token_result(
             .lock()
             .remove(&(block as usize))
             .unwrap_or_default();
+        let sig = FAKE_XBL_SIGNATURE;
         let header = core::mem::size_of::<XUserGetTokenAndSignatureData>();
-        let total = header + token.len();
+        let sig_off = header + token.len();
+        let total = sig_off + sig.len();
         if size < total {
             write_out(used, 0usize);
             return E_INSUFFICIENT_BUFFER;
         }
-        let token_off = header;
-        // SAFETY: `buf` non-nul car `size >= total > 0` ; copie du jeton après l'en-tête.
-        if !token.is_empty() {
-            unsafe {
-                core::ptr::copy_nonoverlapping(token.as_ptr(), buf.add(token_off), token.len())
-            };
+        // SAFETY: `buf` non-nul car `size >= total > 0` ; copie jeton + signature après l'en-tête.
+        unsafe {
+            if !token.is_empty() {
+                core::ptr::copy_nonoverlapping(token.as_ptr(), buf.add(header), token.len());
+            }
+            if !sig.is_empty() {
+                core::ptr::copy_nonoverlapping(sig.as_ptr(), buf.add(sig_off), sig.len());
+            }
         }
         let data = XUserGetTokenAndSignatureData {
             token_size: token.len(),
-            signature_size: 0,
-            // SAFETY: `buf.add(token_off)` reste dans le tampon (vérifié par `total`).
-            token: unsafe { buf.add(token_off) },
-            signature: core::ptr::null_mut(),
+            signature_size: sig.len(),
+            // SAFETY: offsets dans le tampon (vérifiés par `total`).
+            token: unsafe { buf.add(header) },
+            signature: unsafe { buf.add(sig_off) },
         };
         // SAFETY: `buf` aligné sur l'en-tête de structure (début du tampon).
         unsafe { (buf.cast::<XUserGetTokenAndSignatureData>()).write_unaligned(data) };

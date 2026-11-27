@@ -384,6 +384,7 @@ extern "win64" fn HCHttpCallCreate(out_call: *mut usize) -> HResult {
         drop(d);
         let h = NEXT_CALL.fetch_add(0x10, Ordering::AcqRel);
         CALLS.lock().insert(h, Arc::new(Mutex::new(c)));
+        sb_debug!(CH, "HCHttpCallCreate() -> {h:#x}");
         hr(out(out_call, h))
     })
 }
