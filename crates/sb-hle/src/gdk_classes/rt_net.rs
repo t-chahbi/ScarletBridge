@@ -8,17 +8,18 @@
 #![allow(clippy::too_many_arguments)]
 
 use core::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-use sb_common::abi::{E_FAIL, E_INVALIDARG, HResult, S_OK};
+use sb_common::abi::{HResult, E_FAIL, E_INVALIDARG, S_OK};
 use sb_common::ffi_guard;
 
-use super::ClassDef;
 use super::rt_user::{
-    E_NETWORK_UNREACHABLE, complete_async, drop_token, guid, new_token, peek_done, qi_fn,
-    read_cstr, read_wstr, singleton, submit_completion, take_done, token_is_live, write_out,
+    complete_async, drop_token, guid, new_token, peek_done, qi_fn, read_cstr, read_wstr, singleton,
+    submit_completion, take_done, token_is_live, write_out, E_NETWORK_UNREACHABLE,
 };
-use crate::com::{ComHeader, Guid, VtblSlot, com_add_ref, com_release, vslot};
+use super::ClassDef;
+use crate::com::{com_add_ref, com_release, vslot, ComHeader, Guid, VtblSlot};
 use crate::gdk_xs::XAsyncBlock;
 
 const CHANNEL: &str = "gdk_net";
@@ -44,14 +45,18 @@ const _: () = assert!(core::mem::size_of::<ConnectivityHint>() == 16);
 const _: () = assert!(core::mem::offset_of!(ConnectivityHint, iana_interface_type) == 8);
 const _: () = assert!(core::mem::offset_of!(ConnectivityHint, network_initialized) == 12);
 
-/// `XNetworkingConnectivityLevelHint::None`.
-const LEVEL_NONE: u32 = 1;
+/// `XNetworkingConnectivityLevelHint::InternetAccess`.
+const LEVEL_INTERNET_ACCESS: u32 = 3;
 /// `XNetworkingConnectivityCostHint::Unknown`.
 const COST_UNKNOWN: u32 = 0;
 
-/// Indice hors ligne : réseau initialisé, aucune connectivité.
+/// Indice de connectivité par défaut : le titre (GTA6) attend
+/// `connectivity_level ∈ {InternetAccess, ConstrainedInternetAccess}` (fonction « IsOnline »
+/// de la boucle d'attente) avant de franchir l'init des services Rockstar et d'afficher l'écran
+/// de sélection de compte. On signale donc l'accès internet par défaut ; `SB_NET_LEVEL`/`
+/// `SB_NET_INITIALIZED` permettent de re-simuler un état hors ligne.
 static OFFLINE_HINT: ConnectivityHint = ConnectivityHint {
-    connectivity_level: LEVEL_NONE,
+    connectivity_level: LEVEL_INTERNET_ACCESS,
     connectivity_cost: COST_UNKNOWN,
     iana_interface_type: 0,
     network_initialized: 1,
@@ -59,6 +64,23 @@ static OFFLINE_HINT: ConnectivityHint = ConnectivityHint {
     over_data_limit: 0,
     roaming: 0,
 };
+
+/// Indice retourné par `GetConnectivityHint`, surchargeable par `SB_NET_LEVEL` /
+/// `SB_NET_INITIALIZED` (diagnostic de l'attente de connectivité du titre : GTA6 attend
+/// `connectivity_level ∈ {InternetAccess, ConstrainedInternetAccess}` avant d'afficher
+/// l'écran de sélection de compte).
+fn current_hint() -> ConnectivityHint {
+    let mut h = OFFLINE_HINT;
+    if let Ok(v) = std::env::var("SB_NET_LEVEL") {
+        if let Ok(lvl) = v.trim().parse::<u32>() {
+            h.connectivity_level = lvl;
+        }
+    }
+    if let Ok(v) = std::env::var("SB_NET_INITIALIZED") {
+        h.network_initialized = u8::from(v.trim() != "0");
+    }
+    h
+}
 
 /// `XNetworkingTcpQueuedReceivedBufferUsageStatistics` : 5 compteurs 64 bits (= l'union
 /// `XNetworkingStatisticsBuffer`).
@@ -275,7 +297,20 @@ extern "win64" fn net_get_connectivity_hint(
         if out.is_null() {
             return E_INVALIDARG;
         }
-        write_out(out, OFFLINE_HINT);
+        // Diagnostic de fréquence (une ligne au premier appel puis toutes les 1000) : utile pour
+        // confirmer que le titre sonde la connectivité en boucle (attente d'accès internet).
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+        let hint = current_hint();
+        if n == 1 || n.is_multiple_of(1000) {
+            sb_common::sb_debug!(
+                CHANNEL,
+                "GetConnectivityHint (appel #{n}) -> level={}, initialized={}",
+                hint.connectivity_level,
+                hint.network_initialized
+            );
+        }
+        write_out(out, hint);
         S_OK
     })
 }
@@ -556,7 +591,7 @@ mod tests {
             roaming: 1,
         };
         assert_eq!(g(o, &mut h), S_OK);
-        assert_eq!(h.connectivity_level, LEVEL_NONE);
+        assert_eq!(h.connectivity_level, LEVEL_INTERNET_ACCESS);
         assert_eq!(h.network_initialized, 1);
         assert_eq!(
             (h.approaching_data_limit, h.over_data_limit, h.roaming),
@@ -620,7 +655,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(HINT_CALLS.load(Ordering::SeqCst), 1);
         assert_eq!(HINT_CTX.load(Ordering::SeqCst), 0x1234);
-        assert_eq!(HINT_LEVEL.load(Ordering::SeqCst), LEVEL_NONE);
+        assert_eq!(HINT_LEVEL.load(Ordering::SeqCst), LEVEL_INTERNET_ACCESS);
         assert_eq!(unreg(o, t, 1), 1);
     }
 
