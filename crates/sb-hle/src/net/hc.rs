@@ -468,6 +468,7 @@ extern "win64" fn HCHttpCallRequestSetUrl(h: usize, method: *const u8, url: *con
             (Ok(m), Ok(u)) => (m, u),
             _ => return E_INVALIDARG,
         };
+        sb_debug!(CH, "HCHttpCallRequestSetUrl({m} {u})");
         with_mut_call(h, |c| {
             c.method = cstring(&m);
             c.url = cstring(&u);

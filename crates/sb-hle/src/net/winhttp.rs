@@ -386,6 +386,7 @@ extern "win64" fn WinHttpConnect(
         };
         o.server = name;
         o.port = port;
+        sb_debug!(CH, "WinHttpConnect({} : {})", o.server, o.port);
         set_error(0);
         register(o)
     })
@@ -467,6 +468,9 @@ extern "win64" fn WinHttpOpenRequest(
             read_pos: 0,
         });
         set_error(0);
+        if let Some(r) = o.req.as_ref() {
+            sb_debug!(CH, "WinHttpOpenRequest({} {})", r.verb, r.path);
+        }
         register(o)
     })
 }
