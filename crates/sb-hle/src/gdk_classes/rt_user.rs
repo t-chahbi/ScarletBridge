@@ -210,39 +210,6 @@ pub(super) fn take_done(block: *mut XAsyncBlock) -> Option<Done> {
     done_map().lock().remove(&(block as usize))
 }
 
-// ---------------------------------------------------------------------------------------------
-// Jeton XBL factice (offline) — `XUserGetTokenAndSignature[Utf16]`
-// ---------------------------------------------------------------------------------------------
-
-/// `XUserGetTokenAndSignatureData` (32 octets) retourné par `XUserGetTokenAndSignatureResult`.
-/// Le résultat utilise un **double pointeur** (`XUserGetTokenAndSignatureData**`) pointant vers
-/// la structure placée en tête du tampon.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct XUserGetTokenAndSignatureData {
-    pub token_size: usize,
-    pub signature_size: usize,
-    pub token: *mut u8,
-    pub signature: *mut u8,
-}
-const _: () = assert!(core::mem::size_of::<XUserGetTokenAndSignatureData>() == 32);
-const _: () = assert!(core::mem::offset_of!(XUserGetTokenAndSignatureData, signature_size) == 8);
-const _: () = assert!(core::mem::offset_of!(XUserGetTokenAndSignatureData, token) == 16);
-const _: () = assert!(core::mem::offset_of!(XUserGetTokenAndSignatureData, signature) == 24);
-
-/// Jeton XSTS factice livré hors ligne : structure JWT valide (en-tête + charge utile + signature)
-/// avec le `xuid` et le `gamertag` du joueur fictif, pour franchir la validation locale du titre.
-const FAKE_XBL_TOKEN: &[u8] = b"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsIng1dCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAifQ.eyJJc3N1ZUluc3RhbnQiOiIyMDI1LTAxLTAxVDAwOjAwOjAwWiIsIk5vdEFmdGVyIjoiMjAzMC0wMS0wMVQwMDowMDowMFoiLCJUb2tlbiI6ImZha2UiLCJEaXNwbGF5Q2xhaW1zIjp7Inh1aSI6W3sidWhzIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCJ9XX0sInh1aWQiOiIyNTMzMjc0NzkwMzk1OTA1IiwiZ3QiOiJQbGF5ZXIifQ.ZmFrZXNpZw";
-
-/// Signature factice associée au jeton (l'en-tête `Signature` des requêtes ROS).
-const FAKE_XBL_SIGNATURE: &[u8] = b"ZmFrZXNpZw";
-
-/// Jetons factices par bloc asynchrone (consommés à l'appel `...Result`).
-fn token_store() -> &'static Mutex<HashMap<usize, Vec<u8>>> {
-    static M: OnceLock<Mutex<HashMap<usize, Vec<u8>>>> = OnceLock::new();
-    M.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 type SubmitFn = extern "win64" fn(usize, u32, *mut c_void, usize) -> HResult;
 type ProcessQueueFn = extern "win64" fn(*mut usize) -> WinBool;
 
@@ -662,90 +629,22 @@ extern "win64" fn user_result_buffer_none(
     })
 }
 
-/// `XUserGetTokenAndSignature[Utf16]AsyncResultSize` : taille du tampon nécessaire.
-extern "win64" fn user_token_result_size(
-    _this: *mut c_void,
-    block: *mut XAsyncBlock,
-    out: *mut usize,
-) -> HResult {
-    ffi_guard!(CHANNEL, "XUserGetTokenAndSignature...ResultSize", E_FAIL, {
-        if block.is_null() || out.is_null() {
-            return E_INVALIDARG;
-        }
-        write_out(out, 0usize);
-        let Some(d) = peek_done(block) else {
-            return E_INVALIDARG;
-        };
-        if d.hr < 0 {
-            return d.hr;
-        }
-        let len = token_store()
-            .lock()
-            .get(&(block as usize))
-            .map_or(0, Vec::len);
-        write_out(
-            out,
-            core::mem::size_of::<XUserGetTokenAndSignatureData>() + len + FAKE_XBL_SIGNATURE.len(),
-        );
-        S_OK
-    })
-}
-
-/// `XUserGetTokenAndSignature[Utf16]Result` : place la structure
-/// `XUserGetTokenAndSignatureData` en tête du tampon, le jeton factice puis sa signature juste
-/// après, et renvoie le pointeur de structure via le double pointeur `ptr_to_buffer`.
-extern "win64" fn user_token_result(
+/// `XUserGetTokenAndSignature[Utf16]Result` d'une opération absente.
+extern "win64" fn user_token_result_none(
     _this: *mut c_void,
     block: *mut XAsyncBlock,
     size: usize,
-    buf: *mut u8,
-    ptr_to_buffer: *mut *mut XUserGetTokenAndSignatureData,
+    buf: *mut c_void,
+    ptr_to_buffer: *mut *mut c_void,
     used: *mut usize,
 ) -> HResult {
     ffi_guard!(CHANNEL, "XUserGetTokenAndSignatureResult", E_FAIL, {
         if block.is_null() || ptr_to_buffer.is_null() || (buf.is_null() && size != 0) {
             return E_INVALIDARG;
         }
-        let Some(d) = take_done(block) else {
-            return E_INVALIDARG;
-        };
-        if d.hr < 0 {
-            return d.hr;
-        }
-        let token = token_store()
-            .lock()
-            .remove(&(block as usize))
-            .unwrap_or_default();
-        let sig = FAKE_XBL_SIGNATURE;
-        let header = core::mem::size_of::<XUserGetTokenAndSignatureData>();
-        let sig_off = header + token.len();
-        let total = sig_off + sig.len();
-        if size < total {
-            write_out(used, 0usize);
-            return E_INSUFFICIENT_BUFFER;
-        }
-        // SAFETY: `buf` non-nul car `size >= total > 0` ; copie jeton + signature après l'en-tête.
-        unsafe {
-            if !token.is_empty() {
-                core::ptr::copy_nonoverlapping(token.as_ptr(), buf.add(header), token.len());
-            }
-            if !sig.is_empty() {
-                core::ptr::copy_nonoverlapping(sig.as_ptr(), buf.add(sig_off), sig.len());
-            }
-        }
-        let data = XUserGetTokenAndSignatureData {
-            token_size: token.len(),
-            signature_size: sig.len(),
-            // SAFETY: offsets dans le tampon (vérifiés par `total`).
-            token: unsafe { buf.add(header) },
-            signature: unsafe { buf.add(sig_off) },
-        };
-        // SAFETY: `buf` aligné sur l'en-tête de structure (début du tampon).
-        unsafe { (buf.cast::<XUserGetTokenAndSignatureData>()).write_unaligned(data) };
-        // SAFETY: `ptr_to_buffer` non-nul ; renvoie un pointeur typé vers le début du tampon.
-        unsafe { *ptr_to_buffer = buf.cast::<XUserGetTokenAndSignatureData>() };
-        write_out(used, total);
-        S_OK
+        write_out(ptr_to_buffer, core::ptr::null_mut::<c_void>());
+        write_out(used, 0usize);
+        E_INVALIDARG
     })
 }
 
@@ -839,14 +738,10 @@ extern "win64" fn user_token_async(
         }
         sb_info!(
             CHANNEL,
-            "XUserGetTokenAndSignatureAsync({}): jeton XBL factice (offline)",
+            "XUserGetTokenAndSignatureAsync({}): hors ligne -> E_GAMEUSER_FAILED_TO_GET_TOKEN",
             read_cstr(url).unwrap_or_default()
         );
-        token_store()
-            .lock()
-            .insert(block as usize, FAKE_XBL_TOKEN.to_vec());
-        complete_async(block, S_OK, 0);
-        S_OK
+        E_GAMEUSER_FAILED_TO_GET_TOKEN
     })
 }
 
@@ -875,14 +770,10 @@ extern "win64" fn user_token_utf16_async(
         }
         sb_info!(
             CHANNEL,
-            "XUserGetTokenAndSignatureUtf16Async({}): jeton XBL factice (offline)",
+            "XUserGetTokenAndSignatureUtf16Async({}): hors ligne -> E_GAMEUSER_FAILED_TO_GET_TOKEN",
             read_wstr(url).unwrap_or_default()
         );
-        token_store()
-            .lock()
-            .insert(block as usize, FAKE_XBL_TOKEN.to_vec());
-        complete_async(block, S_OK, 0);
-        S_OK
+        E_GAMEUSER_FAILED_TO_GET_TOKEN
     })
 }
 
@@ -1027,11 +918,11 @@ static USER_VTBL: [VtblSlot; USER_SLOT_COUNT] = [
     vslot(user_resolve_privilege_async as *const c_void), // 21
     vslot(user_result_plain as *const c_void),            // 22
     vslot(user_token_async as *const c_void),             // 23
-    vslot(user_token_result_size as *const c_void),       // 24
-    vslot(user_token_result as *const c_void),            // 25
+    vslot(user_result_size_none as *const c_void),        // 24
+    vslot(user_token_result_none as *const c_void),       // 25
     vslot(user_token_utf16_async as *const c_void),       // 26
-    vslot(user_token_result_size as *const c_void),       // 27
-    vslot(user_token_result as *const c_void),            // 28
+    vslot(user_result_size_none as *const c_void),        // 27
+    vslot(user_token_result_none as *const c_void),       // 28
     vslot(user_resolve_issue_async as *const c_void),     // 29
     vslot(user_result_plain as *const c_void),            // 30
     vslot(user_resolve_issue_utf16_async as *const c_void), // 31
@@ -1456,7 +1347,7 @@ mod tests {
                 nullp,
                 &mut *b
             ),
-            S_OK
+            E_GAMEUSER_FAILED_TO_GET_TOKEN
         );
         assert_eq!(
             tok(
@@ -1473,7 +1364,7 @@ mod tests {
             ),
             E_INVALIDARG
         );
-        assert_eq!(b.internal[0], 1, "token XBL factice livré (bloc terminé)");
+        assert_eq!(b.internal[0], 0, "aucun XAsyncBlock en attente");
         let wurl: Vec<u16> = "https://x/\0".encode_utf16().collect();
         let wm: Vec<u16> = "GET\0".encode_utf16().collect();
         let tok16: extern "win64" fn(
@@ -1501,7 +1392,7 @@ mod tests {
                 nullp,
                 &mut *b
             ),
-            S_OK
+            E_GAMEUSER_FAILED_TO_GET_TOKEN
         );
         assert_eq!(
             tok16(
@@ -1547,14 +1438,13 @@ mod tests {
             ri16(o, h, nullp.cast(), &mut *b),
             E_GAMEUSER_FAILED_TO_RESOLVE
         );
-        // Résultats sans opération (bloc neuf, non pollué par les appels de jeton ci-dessus).
-        let mut fresh = new_block();
+        // Résultats sans opération.
         let sz: extern "win64" fn(*mut c_void, *mut XAsyncBlock, *mut usize) -> HResult =
             slot(o, 24);
         let mut n = 5usize;
-        assert_eq!(sz(o, &mut *fresh, &mut n), E_INVALIDARG);
+        assert_eq!(sz(o, &mut *b, &mut n), E_INVALIDARG);
         assert_eq!(n, 0);
-        assert_eq!(sz(o, &mut *fresh, core::ptr::null_mut()), E_INVALIDARG);
+        assert_eq!(sz(o, &mut *b, core::ptr::null_mut()), E_INVALIDARG);
         // Déferral.
         let d: extern "win64" fn(*mut c_void, *mut usize) -> HResult = slot(o, 35);
         let mut dh = 5usize;

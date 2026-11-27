@@ -16,8 +16,7 @@ use sb_common::ffi_guard;
 
 use super::rt_user::{
     complete_async, drop_token, guid, new_token, peek_done, qi_fn, read_cstr, read_wstr, singleton,
-    submit_completion, take_done, token_is_live, write_out, E_INSUFFICIENT_BUFFER,
-    E_NETWORK_UNREACHABLE,
+    submit_completion, take_done, token_is_live, write_out, E_NETWORK_UNREACHABLE,
 };
 use super::ClassDef;
 use crate::com::{com_add_ref, com_release, vslot, ComHeader, Guid, VtblSlot};
@@ -46,18 +45,17 @@ const _: () = assert!(core::mem::size_of::<ConnectivityHint>() == 16);
 const _: () = assert!(core::mem::offset_of!(ConnectivityHint, iana_interface_type) == 8);
 const _: () = assert!(core::mem::offset_of!(ConnectivityHint, network_initialized) == 12);
 
-/// `XNetworkingConnectivityLevelHint::InternetAccess`.
-const LEVEL_INTERNET_ACCESS: u32 = 3;
+/// `XNetworkingConnectivityLevelHint::None`.
+const LEVEL_NONE: u32 = 1;
 /// `XNetworkingConnectivityCostHint::Unknown`.
 const COST_UNKNOWN: u32 = 0;
 
-/// Indice de connectivité par défaut : le titre (GTA6) attend
-/// `connectivity_level ∈ {InternetAccess, ConstrainedInternetAccess}` (fonction « IsOnline »
-/// de la boucle d'attente) avant de franchir l'init des services Rockstar et d'afficher l'écran
-/// de sélection de compte. On signale donc l'accès internet par défaut ; `SB_NET_LEVEL`/`
-/// `SB_NET_INITIALIZED` permettent de re-simuler un état hors ligne.
+/// Indice de connectivité par défaut : comme une console hors ligne (cf. VIctory) —
+/// pile réseau initialisée, aucune connectivité (`level = None`). Le titre atteint ses
+/// menus avec cet indice ; les services en ligne sont des tâches de fond.
+/// `SB_NET_LEVEL`/`SB_NET_INITIALIZED` permettent de simuler d'autres états.
 static OFFLINE_HINT: ConnectivityHint = ConnectivityHint {
-    connectivity_level: LEVEL_INTERNET_ACCESS,
+    connectivity_level: LEVEL_NONE,
     connectivity_cost: COST_UNKNOWN,
     iana_interface_type: 0,
     network_initialized: 1,
@@ -67,9 +65,7 @@ static OFFLINE_HINT: ConnectivityHint = ConnectivityHint {
 };
 
 /// Indice retourné par `GetConnectivityHint`, surchargeable par `SB_NET_LEVEL` /
-/// `SB_NET_INITIALIZED` (diagnostic de l'attente de connectivité du titre : GTA6 attend
-/// `connectivity_level ∈ {InternetAccess, ConstrainedInternetAccess}` avant d'afficher
-/// l'écran de sélection de compte).
+/// `SB_NET_INITIALIZED` pour le diagnostic.
 fn current_hint() -> ConnectivityHint {
     let mut h = OFFLINE_HINT;
     if let Ok(v) = std::env::var("SB_NET_LEVEL") {
@@ -95,7 +91,7 @@ qi_fn!(
 
 // -- port UDP multijoueur préféré (slots 3..7) -------------------------------------------------
 
-/// Port UDP multijoueur préféré par défaut (comme un titre Xbox hors ligne).
+/// Port UDP multijoueur par défaut documenté (cf. VIctory).
 const DEFAULT_UDP_PORT: u16 = 3074;
 
 extern "win64" fn net_query_port(_this: *mut c_void, out: *mut u16) -> HResult {
@@ -107,7 +103,7 @@ extern "win64" fn net_query_port(_this: *mut c_void, out: *mut u16) -> HResult {
             if out.is_null() {
                 return E_INVALIDARG;
             }
-            // Requête LOCALE (configuration) : réussit même hors ligne, comme sur console.
+            // Requête LOCALE (configuration) : réussit hors ligne, comme sur console.
             write_out(out, DEFAULT_UDP_PORT);
             S_OK
         }
@@ -182,17 +178,6 @@ extern "win64" fn net_unregister(_this: *mut c_void, token: u64, _wait: u8) -> u
 
 // -- informations de sécurité d'URL (slots 8..13) ----------------------------------------------
 
-/// `XNetworkingSecurityInformation` (32 octets) : certificat + signature du serveur.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct SecurityInformation {
-    certificate_size: usize,
-    certificate: *mut c_void,
-    signature_size: usize,
-    signature: *mut c_void,
-}
-const _: () = assert!(core::mem::size_of::<SecurityInformation>() == 32);
-
 extern "win64" fn net_url_async(
     _this: *mut c_void,
     url: *const u8,
@@ -208,12 +193,10 @@ extern "win64" fn net_url_async(
             }
             sb_common::sb_debug!(
                 CHANNEL,
-                "QuerySecurityInformationForUrl({}) -> info vide (hors ligne)",
+                "QuerySecurityInformationForUrl({}) -> réseau injoignable",
                 read_cstr(url).unwrap_or_default()
             );
-            // Pas de certificat hors ligne : on renvoie une info vide plutôt que d'échouer,
-            // sinon la machine d'état d'auth Rockstar s'arrête (E_NETWORK_UNREACHABLE).
-            complete_async(block, S_OK, 0);
+            complete_async(block, E_NETWORK_UNREACHABLE, 0);
             S_OK
         }
     )
@@ -234,10 +217,10 @@ extern "win64" fn net_url_utf16_async(
             }
             sb_common::sb_debug!(
                 CHANNEL,
-                "QuerySecurityInformationForUrlUtf16({}) -> info vide (hors ligne)",
+                "QuerySecurityInformationForUrlUtf16({}) -> réseau injoignable",
                 read_wstr(url).unwrap_or_default()
             );
-            complete_async(block, S_OK, 0);
+            complete_async(block, E_NETWORK_UNREACHABLE, 0);
             S_OK
         }
     )
@@ -256,7 +239,7 @@ extern "win64" fn net_url_result_size(
             if block.is_null() || out.is_null() {
                 return E_INVALIDARG;
             }
-            write_out(out, core::mem::size_of::<SecurityInformation>());
+            write_out(out, 0usize);
             match peek_done(block) {
                 Some(d) => d.hr,
                 None => E_INVALIDARG,
@@ -269,8 +252,8 @@ extern "win64" fn net_url_result(
     _this: *mut c_void,
     block: *mut XAsyncBlock,
     size: usize,
-    buffer: *mut u8,
     used: *mut usize,
+    buffer: *mut u8,
     info: *mut *mut c_void,
 ) -> HResult {
     ffi_guard!(
@@ -281,33 +264,12 @@ extern "win64" fn net_url_result(
             if block.is_null() || info.is_null() || (buffer.is_null() && size != 0) {
                 return E_INVALIDARG;
             }
-            let Some(d) = peek_done(block) else {
-                write_out(used, 0usize);
-                return E_INVALIDARG;
-            };
-            if d.hr < 0 {
-                write_out(used, 0usize);
-                return d.hr;
+            write_out(used, 0usize);
+            write_out(info, core::ptr::null_mut::<c_void>());
+            match take_done(block) {
+                Some(d) => d.hr,
+                None => E_INVALIDARG,
             }
-            let need = core::mem::size_of::<SecurityInformation>();
-            if size < need {
-                // Tampon trop petit : on ne consomme pas le résultat (l'appelant peut réessayer).
-                write_out(used, 0usize);
-                return E_INSUFFICIENT_BUFFER;
-            }
-            if take_done(block).is_none() {
-                write_out(used, 0usize);
-                return E_INVALIDARG;
-            }
-            // Info de sécurité vide (aucun certificat hors ligne), pointée dans le tampon invité.
-            let si = SecurityInformation::default();
-            // SAFETY: `buffer` non-nul et `size >= need` ; `info` non-nul (vérifiés).
-            unsafe {
-                (buffer.cast::<SecurityInformation>()).write_unaligned(si);
-                *info = buffer.cast::<c_void>();
-            }
-            write_out(used, need);
-            S_OK
         }
     )
 }
@@ -509,7 +471,7 @@ mod tests {
         let o = net();
         let q: extern "win64" fn(*mut c_void, *mut u16) -> HResult = slot(o, 3);
         let mut port = 9u16;
-        // Requête locale : doit réussir hors ligne avec le port par défaut.
+        // Requête locale : réussit hors ligne avec le port par défaut.
         assert_eq!(q(o, &mut port), S_OK);
         assert_eq!(port, DEFAULT_UDP_PORT);
         assert_eq!(q(o, core::ptr::null_mut()), E_INVALIDARG);
@@ -543,28 +505,26 @@ mod tests {
             *mut c_void,
             *mut XAsyncBlock,
             usize,
-            *mut u8,
             *mut usize,
+            *mut u8,
             *mut *mut c_void,
         ) -> HResult = slot(o, 10);
         let mut b = new_block();
         assert_eq!(a(o, core::ptr::null(), &mut *b), E_INVALIDARG);
-        // Hors ligne : l'info de sécurité est vide mais l'appel réussit.
         assert_eq!(a(o, b"https://x.invalid\0".as_ptr(), &mut *b), S_OK);
         let mut n = 7usize;
-        assert_eq!(sz(o, &mut *b, &mut n), S_OK);
-        assert_eq!(n, 32);
+        assert_eq!(sz(o, &mut *b, &mut n), E_NETWORK_UNREACHABLE);
+        assert_eq!(n, 0);
         assert_eq!(sz(o, &mut *b, core::ptr::null_mut()), E_INVALIDARG);
         let mut info: *mut c_void = 1usize as *mut c_void;
-        let mut buf = [0u8; 32];
-        let mut used = 0usize;
+        let mut buf = [0u8; 8];
         assert_eq!(
             res(
                 o,
                 &mut *b,
-                32,
-                buf.as_mut_ptr(),
+                8,
                 core::ptr::null_mut(),
+                buf.as_mut_ptr(),
                 core::ptr::null_mut()
             ),
             E_INVALIDARG
@@ -574,26 +534,13 @@ mod tests {
                 o,
                 &mut *b,
                 8,
+                core::ptr::null_mut(),
                 buf.as_mut_ptr(),
-                &mut used,
                 &mut info
             ),
-            E_INSUFFICIENT_BUFFER
+            E_NETWORK_UNREACHABLE
         );
-        assert_eq!(
-            res(
-                o,
-                &mut *b,
-                32,
-                buf.as_mut_ptr(),
-                &mut used,
-                &mut info
-            ),
-            S_OK
-        );
-        assert_eq!(used, 32);
-        assert!(!info.is_null());
-        assert_eq!(info, buf.as_mut_ptr().cast());
+        assert!(info.is_null());
 
         // Variante UTF-16.
         let a16: extern "win64" fn(*mut c_void, *const u16, *mut XAsyncBlock) -> HResult =
@@ -604,8 +551,8 @@ mod tests {
             *mut c_void,
             *mut XAsyncBlock,
             usize,
-            *mut u8,
             *mut usize,
+            *mut u8,
             *mut *mut c_void,
         ) -> HResult = slot(o, 13);
         let w: Vec<u16> = "https://x.invalid\0".encode_utf16().collect();
@@ -613,21 +560,18 @@ mod tests {
         assert_eq!(a16(o, core::ptr::null(), &mut *b2), E_INVALIDARG);
         assert_eq!(a16(o, w.as_ptr(), core::ptr::null_mut()), E_INVALIDARG);
         assert_eq!(a16(o, w.as_ptr(), &mut *b2), S_OK);
-        assert_eq!(sz16(o, &mut *b2, &mut n), S_OK);
-        assert_eq!(n, 32);
-        let mut buf2 = [0u8; 32];
+        assert_eq!(sz16(o, &mut *b2, &mut n), E_NETWORK_UNREACHABLE);
         assert_eq!(
             res16(
                 o,
                 &mut *b2,
-                32,
-                buf2.as_mut_ptr(),
-                &mut used,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
                 &mut info
             ),
-            S_OK
+            E_NETWORK_UNREACHABLE
         );
-        assert_eq!(used, 32);
     }
 
     #[test]
@@ -650,7 +594,7 @@ mod tests {
             roaming: 1,
         };
         assert_eq!(g(o, &mut h), S_OK);
-        assert_eq!(h.connectivity_level, LEVEL_INTERNET_ACCESS);
+        assert_eq!(h.connectivity_level, LEVEL_NONE);
         assert_eq!(h.network_initialized, 1);
         assert_eq!(
             (h.approaching_data_limit, h.over_data_limit, h.roaming),
@@ -714,7 +658,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(HINT_CALLS.load(Ordering::SeqCst), 1);
         assert_eq!(HINT_CTX.load(Ordering::SeqCst), 0x1234);
-        assert_eq!(HINT_LEVEL.load(Ordering::SeqCst), LEVEL_INTERNET_ACCESS);
+        assert_eq!(HINT_LEVEL.load(Ordering::SeqCst), LEVEL_NONE);
         assert_eq!(unreg(o, t, 1), 1);
     }
 
