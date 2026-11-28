@@ -335,6 +335,34 @@ extern "win64" fn acquire_license_for_package_result(
     })
 }
 
+// 71 : (context, storeId, async) — durables non possédés : l'opération réussit
+// mais la licence rendue est invalide (comportement console hors ligne).
+extern "win64" fn acquire_license_for_durables_async(
+    _this: *mut c_void,
+    _context: usize,
+    store_id: *const u8,
+    block: *mut XAsyncBlock,
+) -> HResult {
+    ffi_guard!(CHANNEL, "XStoreAcquireLicenseForDurablesAsync", E_FAIL, {
+        if let Err(hr) = async_check(block) {
+            return hr;
+        }
+        if store_id.is_null() {
+            return E_INVALIDARG;
+        }
+        finish(block, Ok((size_of::<usize>(), AsyncPayload::Handle(0))))
+    })
+}
+
+// 72 : résultat de la licence durable (handle 0 = invalide).
+extern "win64" fn acquire_license_for_durables_result(
+    _this: *mut c_void,
+    block: *mut XAsyncBlock,
+    out: *mut usize,
+) -> HResult {
+    acquire_license_for_package_result(_this, block, out)
+}
+
 // 22
 extern "win64" fn is_license_valid(_this: *mut c_void, lic: usize) -> u8 {
     ffi_guard!(CHANNEL, "XStoreIsLicenseValid", 0u8, {
@@ -659,8 +687,8 @@ static VTBL: [VtblSlot; VTBL_SLOTS] = [
     vslot(register_package_license_lost as *const c_void), // 68
     vslot(unregister_token as *const c_void),              // 69
     unimpl!(70),
-    fail!(71),
-    fail!(72),
+    vslot(acquire_license_for_durables_async as *const c_void), // 71
+    vslot(acquire_license_for_durables_result as *const c_void), // 72
     fail!(73),
     fail!(74),
     fail!(75),
@@ -1040,6 +1068,33 @@ mod tests {
         );
     }
 
+    /// Licence durable hors ligne : l'opération réussit (S_OK) mais le handle
+    /// rendu est invalide, comme sur console ; c'est ce que le titre attend
+    /// (un E_FAIL synchrone provoquait son assert au chargement).
+    #[test]
+    fn durable_license_succeeds_with_invalid_handle() {
+        let obj = query_class(&CLSID);
+        let ctx = context(obj);
+        let mut b = blk();
+        assert_eq!(
+            vcall!(obj, 71, (usize, *const u8, *mut XAsyncBlock) -> HResult, ctx, b"9XYZ\0".as_ptr(), &mut b),
+            S_OK
+        );
+        let mut lic = usize::MAX;
+        assert_eq!(
+            vcall!(obj, 72, (*mut XAsyncBlock, *mut usize) -> HResult, &mut b, &mut lic),
+            S_OK
+        );
+        assert_eq!(lic, 0);
+        assert_eq!(vcall!(obj, 22, (usize) -> u8, lic), 0);
+
+        let mut b2 = blk();
+        assert_eq!(
+            vcall!(obj, 71, (usize, *const u8, *mut XAsyncBlock) -> HResult, ctx, core::ptr::null(), &mut b2),
+            E_INVALIDARG
+        );
+    }
+
     #[test]
     fn unavailable_operations_fail_synchronously() {
         let obj = query_class(&CLSID);
@@ -1047,7 +1102,7 @@ mod tests {
         let failing: Vec<usize> = (33..=45)
             .chain(49..=54)
             .chain(58..=65)
-            .chain([71, 72, 73, 74, 75, 76, 82, 83])
+            .chain([73, 74, 75, 76, 82, 83])
             .collect();
         for n in failing {
             let mut b = blk();
