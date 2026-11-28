@@ -1104,10 +1104,19 @@ impl VulkanRenderer {
                                 items.push(Item::Buf(b.binding, buf_infos.len() - 1));
                             }
                             ("storage_buffer", _) => {
-                                sb_warn!(
-                                    "renderer",
-                                    "ressource {r} (V#) non résolue : tampon de zéros lié"
-                                );
+                                static LOGGED_V: std::sync::atomic::AtomicU32 =
+                                    std::sync::atomic::AtomicU32::new(0);
+                                if LOGGED_V.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                                    sb_warn!(
+                                        "renderer",
+                                        "ressource {r} (V#) non résolue : tampon de zéros lié"
+                                    );
+                                } else {
+                                    sb_debug!(
+                                        "renderer",
+                                        "ressource {r} (V#) non résolue : tampon de zéros lié"
+                                    );
+                                }
                                 let buf = make_buffer(&[0u8; 16], temp)?;
                                 buf_infos.push(
                                     vk::DescriptorBufferInfo::default()

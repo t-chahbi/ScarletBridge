@@ -880,7 +880,12 @@ impl ModuleManager {
         static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
         let list = LIST.get_or_init(|| {
             let mut v = parse_guest_dll_list(std::env::var("SB_GUEST_DLLS").ok());
-            if std::env::var("SB_HLE_BINK").ok().as_deref() != Some("1") {
+            // Le décodeur Bink guest utilise des tables de descripteurs GPU que le
+            // bridge ne résout pas encore (V# à zéro -> assert du titre). Par défaut,
+            // on garde le HLE (cinématique noire mais stable). SB_GUEST_BINK=1 force
+            // le vrai décodeur pour le diagnostic.
+            let guest_bink = std::env::var("SB_GUEST_BINK").ok().as_deref() == Some("1");
+            if guest_bink {
                 for b in ["bink2scarlett", "bink2w64"] {
                     if !v.iter().any(|x| x == b) {
                         v.push(b.to_string());
