@@ -861,11 +861,22 @@ impl ModuleManager {
     }
 
     /// `SB_GUEST_DLLS=msvcp140,concrt140` : DLL redistribuables fournies avec l'application à
-    /// charger comme DLL invitées (code réel) plutôt que via le HLE. Opt-in : un symbole absent
-    /// de la DLL retombe sur le HLE puis sur les trampolines.
+    /// Indique si cette DLL doit être chargée en tant que DLL invitée réelle lorsqu'elle est
+    /// présente sur disque (ex. `Bink2Scarlett.dll` pour le décodage vidéo natif des cinématiques,
+    /// plus les DLL opt-in via `SB_GUEST_DLLS`). Si absente du disque, retombe sur le HLE.
     fn prefers_guest_dll(&self, dll_name: &str) -> bool {
         static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-        let list = LIST.get_or_init(|| parse_guest_dll_list(std::env::var("SB_GUEST_DLLS").ok()));
+        let list = LIST.get_or_init(|| {
+            let mut v = parse_guest_dll_list(std::env::var("SB_GUEST_DLLS").ok());
+            if std::env::var("SB_HLE_BINK").ok().as_deref() != Some("1") {
+                for b in ["bink2scarlett", "bink2w64"] {
+                    if !v.iter().any(|x| x == b) {
+                        v.push(b.to_string());
+                    }
+                }
+            }
+            v
+        });
         let norm = normalize_dll_name(dll_name);
         let stem = norm.strip_suffix(".dll").unwrap_or(&norm);
         list.iter().any(|n| n == stem)

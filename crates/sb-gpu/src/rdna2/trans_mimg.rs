@@ -472,8 +472,11 @@ impl Tr<'_> {
         if dd && (di.spv_dim == 3 || is_gather) {
             return unsupported(i);
         }
-        // OpImageGather n'accepte ni Lod, ni Bias, ni MinLod
-        if is_gather && (l || lz || b || cl) {
+        // OpImageGather n'accepte ni Lod, ni Bias, ni MinLod. `_lz` (LOD 0) n'a
+        // pas d'équivalent Vulkan pour un gather : on utilise le gather à
+        // dérivées implicites (même approximation que VIctory), les shaders
+        // concernés étant des pixel shaders.
+        if is_gather && (l || b || cl) {
             return unsupported(i);
         }
         // ordre : offset, bias, compare, dérivées, coordonnées, lod, clamp

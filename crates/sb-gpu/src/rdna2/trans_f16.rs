@@ -749,6 +749,31 @@ impl Tr<'_> {
         self.src_i16(&o, sel, signed)
     }
 
+    /// `v_pk_fmac_f16` (VOP2) : `D = S0*S1 + D`, par moitié f16.
+    pub(crate) fn pk_fmac_vop2(&mut self, i: &Instruction) -> TResult<()> {
+        let d = *need(i.dst(), i)?;
+        let Src::Vgpr(dn) = d.src else {
+            return unsupported(i);
+        };
+        let dn = usize::from(dn);
+        let srcs = i.srcs();
+        if srcs.len() < 2 {
+            return unsupported(i);
+        }
+        let mut res = [self.cf(0.0); 2];
+        for (h, slot) in res.iter_mut().enumerate() {
+            let a = self.src_half(&srcs[0], h == 1)?;
+            let b = self.src_half(&srcs[1], h == 1)?;
+            let var = self.vvar(dn);
+            let old = self.load_u32(var);
+            let c = self.half_of(old, h == 1);
+            *slot = self.glsl(Sc::F32, G_FMA, &[a, b, c]);
+        }
+        let r = self.pack2h(res[0], res[1]);
+        self.write_v(dn, r);
+        Ok(())
+    }
+
     pub(crate) fn vop3p(&mut self, i: &Instruction) -> TResult<()> {
         let name = i.base_name();
         let d = *need(i.dst(), i)?;
@@ -757,7 +782,8 @@ impl Tr<'_> {
         };
         let dn = usize::from(dn);
         match name {
-            "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" | "v_pk_fma_f16" => {
+            "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" | "v_pk_fma_f16"
+            | "v_pk_fmac_f16" => {
                 let mut res = [self.cf(0.0); 2];
                 for (h, slot) in res.iter_mut().enumerate() {
                     let (a, b) = (self.pk_f(i, 0, h)?, self.pk_f(i, 1, h)?);
@@ -766,8 +792,15 @@ impl Tr<'_> {
                         "v_pk_mul_f16" => self.op2(OP_FMUL, Sc::F32, a, b),
                         "v_pk_min_f16" => self.glsl(Sc::F32, G_FMIN, &[a, b]),
                         "v_pk_max_f16" => self.glsl(Sc::F32, G_FMAX, &[a, b]),
-                        _ => {
+                        "v_pk_fma_f16" => {
                             let c = self.pk_f(i, 2, h)?;
+                            self.glsl(Sc::F32, G_FMA, &[a, b, c])
+                        }
+                        _ => {
+                            // fmac : l'accumulateur est la destination courante
+                            let var = self.vvar(dn);
+                            let old = self.load_u32(var);
+                            let c = self.half_of(old, h == 1);
                             self.glsl(Sc::F32, G_FMA, &[a, b, c])
                         }
                     };

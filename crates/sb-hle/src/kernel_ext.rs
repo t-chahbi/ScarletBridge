@@ -13,7 +13,7 @@
 #![allow(non_snake_case, unused_variables)]
 
 mod bcrypt;
-mod com_ext;
+pub(crate) mod com_ext;
 pub(crate) mod misc;
 mod msg;
 pub(crate) mod rtl;
@@ -26,6 +26,11 @@ use std::collections::HashMap;
 use std::ffi::CStr;
 
 pub(crate) const CHANNEL: &str = "kernel_ext";
+
+/// Injecte une touche hôte dans la file Win32 du thread qui pompe les messages.
+pub(crate) fn post_guest_key_event(vk: u8, scan: u32, down: bool) {
+    user::post_key_event(vk, scan, down);
+}
 
 pub(crate) const ERROR_SUCCESS: u32 = 0;
 pub(crate) const ERROR_FILE_NOT_FOUND: u32 = 2;

@@ -117,8 +117,13 @@ pub(super) extern "win64" fn CoCreateInstance(
         if !com_available() {
             return CO_E_NOTINITIALIZED;
         }
-        // Aucune classe COM n'est enregistrée (pas de registre) ; les objets WinRT passent par
-        // `RoGetActivationFactory`.
+        // SAFETY: `clsid` et `iid` vérifiés non-nuls ci-dessus.
+        let (clsid_val, iid_val) = unsafe { (*clsid, *iid) };
+        if let Some(hr) = crate::xbox_media::wasapi::try_create_instance(&clsid_val, &iid_val, ppv)
+        {
+            return hr;
+        }
+        // Autres classes COM non enregistrées ; les objets WinRT passent par `RoGetActivationFactory`.
         sb_common::sb_debug!(
             CHANNEL,
             "CoCreateInstance(clsid={}, iid={}) -> REGDB_E_CLASSNOTREG",

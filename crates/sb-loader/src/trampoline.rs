@@ -287,6 +287,19 @@ pub fn peek_memory(addr: usize, len: usize) -> Vec<u8> {
     buf
 }
 
+/// Lit jusqu'à `len` octets de mémoire mappée du processus courant à `addr` sans jamais
+/// déclencher de SIGSEGV (via `process_vm_readv`). Utilisé pour résoudre les ressources GPU
+/// en mémoire unifiée (`XMem` / `VirtualAlloc` / tas invité).
+pub fn read_mapped_memory(addr: usize, len: usize) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; len];
+    let n = read_self(addr, &mut buf);
+    buf.truncate(n);
+    buf
+}
+
 // ==================== Points d'arrêt invités (trace `SB_BREAKPOINTS`) ====================
 
 use std::collections::HashMap;

@@ -1499,6 +1499,24 @@ pub(crate) extern "win64" fn SetThreadIdealProcessor(_handle: usize, ideal: u32)
     ideal
 }
 
+pub(crate) extern "win64" fn SetThreadIdealProcessorEx(
+    _handle: usize,
+    ideal: *const [u8; 4],
+    previous_ideal: *mut [u8; 4],
+) -> WinBool {
+    if !previous_ideal.is_null() {
+        let prev = if !ideal.is_null() {
+            // SAFETY: `PROCESSOR_NUMBER` fait 4 octets.
+            unsafe { core::ptr::read_unaligned(ideal) }
+        } else {
+            [0u8; 4]
+        };
+        // SAFETY: `previous_ideal` vérifié non-nul (4 octets).
+        unsafe { core::ptr::write_unaligned(previous_ideal, prev) };
+    }
+    WIN_TRUE
+}
+
 pub(crate) extern "win64" fn SetThreadDescription(_handle: usize, _desc: *const u16) -> i32 {
     0 // S_OK
 }

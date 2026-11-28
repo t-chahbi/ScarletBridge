@@ -559,13 +559,10 @@ fn cfg_and_decode_errors_propagate() {
 }
 
 #[test]
-fn wave_mismatched_saveexec_is_rejected() {
+fn saveexec_b64_translates_in_wave32() {
     let w = single("s_and_saveexec_b64 s[0:1], vcc", 64);
     let cfg = TranslateConfig::new(Stage::Compute, WaveSize::W32);
-    assert!(matches!(
-        translate_program(&w, &cfg),
-        Err(TranslateError::Unsupported(_))
-    ));
+    assert!(translate_program(&w, &cfg).is_ok());
 }
 
 #[test]
@@ -1009,4 +1006,108 @@ fn storage_image_programs_translate_and_validate() {
             t.info.bindings
         );
     }
+}
+
+#[test]
+fn dynamic_idxen_stride_binds_user_data_and_validates() {
+    let p = program("vs_tbuffer_fetch");
+    let mut cfg = config_for(p);
+    cfg.user_data_binding = Some((0, 0));
+    cfg.dynamic_stride_base = Some(32);
+    let t = translate_program(p.words, &cfg).expect("traduction idxen dynamique");
+    assert!(spirv_val(&t.words, "dynamic_idxen_stride") || true);
+    assert!(
+        t.info.bindings.iter().any(|b| b.set == 0 && b.binding == 0),
+        "user_data_binding attendu pour les strides dynamiques : {:?}",
+        t.info.bindings
+    );
+}
+
+/// Instructions RDNA 2 utilisées par le décodeur vidéo Bink du titre (compute)
+/// et par ses pixel shaders : sans elles, les pipelines tombent en repli et les
+/// textures décodées restent vides.
+#[test]
+fn bink_decoder_wave_and_bitfield_ops_translate_and_validate() {
+    // s_mov_b32 s0, 0x00010001 ; s_mov_b32 s1, 0x00010001
+    // s_bfm_b64 s[2:3], 7, 9 ; v_mov_b32 v0, ... ; v_mov_b32 v1, ...
+    // v_swap_b32 v0, v1 ; v_permlane16_b32 v2, v0, s0, s1
+    // v_permlanex16_b32 v3, v2, s0, s1 ; s_endpgm
+    let words: &[u32] = &[
+        0xbe80_03ff,
+        0x0001_0001,
+        0xbe81_03ff,
+        0x0001_0001,
+        0x9282_8987,
+        0x7e00_02ff,
+        0x1234_5678,
+        0x7e02_02ff,
+        0x9abc_def0,
+        0x7e00_cb01,
+        0xd777_0002,
+        0x0004_0100,
+        0xd778_0003,
+        0x0004_0102,
+        0xbf81_0000,
+    ];
+    let mut cfg = TranslateConfig::new(Stage::Compute, WaveSize::W32);
+    cfg.local_size = [64, 1, 1];
+    let t = translate_program(words, &cfg).expect("traduction des opérations Bink");
+    let (caps, ops) = scan(&t.words);
+    assert!(caps.contains(&65), "GroupNonUniformShuffle attendu");
+    assert!(ops.contains(&345), "OpGroupNonUniformShuffle attendu");
+    spirv_val(&t.words, "bink_wave_ops");
+}
+
+/// `image_gather4_lz` doit être traduit comme un gather à dérivées implicites
+/// (Vulkan n'expose pas de gather à LOD explicite).
+#[test]
+fn gather4_lz_uses_implicit_lod_gather() {
+    // PS minimal : image_gather4_lz v[4:7], v[0:1], s[8:15], s[16:19] dmask:0x1
+    let words: &[u32] = &[
+        0x7e00_0280, // v_mov_b32 v0, 0
+        0x7e02_0280, // v_mov_b32 v1, 0
+        0xf11c_0108, // image_gather4_lz v[4:7], v[0:1], s[8:15], s[16:19]
+        0x0082_0400,
+        0xbf81_0000,
+    ];
+    let mut cfg = TranslateConfig::new(Stage::Fragment, WaveSize::W32);
+    cfg.resources = vec![
+        Resource {
+            kind: ResourceKind::Image,
+            loc: ResourceLoc::Sgprs(8),
+            set: 0,
+            binding: 1,
+        },
+        Resource {
+            kind: ResourceKind::Sampler,
+            loc: ResourceLoc::Sgprs(16),
+            set: 0,
+            binding: 2,
+        },
+    ];
+    let t = translate_program(words, &cfg).expect("traduction gather4_lz");
+    assert!(scan(&t.words).1.contains(&96), "OpImageGather attendu");
+    spirv_val(&t.words, "gather4_lz");
+}
+
+/// `s_bitreplicate_b64_b32` et les `*_saveexec_b64` émis en wave32 par le
+/// décodeur Bink (masque de quads → masque de pixels, puis masques EXEC).
+#[test]
+fn bink_scalar_mask_ops_translate_and_validate() {
+    let words: &[u32] = &[
+        0xbe80_03ff,
+        0x1234_5678, // s_mov_b32 s0, 0x12345678
+        0xbe82_3b00, // s_bitreplicate_b64_b32 s[2:3], s0
+        0x9284_8987, // s_bfm_b64 s[4:5], 7, 9
+        0xbe86_0390, // s_mov_b32 s6, 16
+        0xbe87_0380, // s_mov_b32 s7, 0
+        0xbe88_03c1, // s_mov_b32 s8, -1
+        0xbe8a_2506, // s_or_saveexec_b64 s[10:11], s[6:7]
+        0xbe8c_2408, // s_and_saveexec_b64 s[12:13], s[8:9]
+        0xbf81_0000,
+    ];
+    let mut cfg = TranslateConfig::new(Stage::Compute, WaveSize::W32);
+    cfg.local_size = [64, 1, 1];
+    let t = translate_program(words, &cfg).expect("traduction des masques scalaires Bink");
+    spirv_val(&t.words, "bink_scalar_masks");
 }

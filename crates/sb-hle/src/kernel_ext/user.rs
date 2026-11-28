@@ -6,7 +6,7 @@
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -640,6 +640,9 @@ pub(super) extern "win64" fn SendMessageW(hwnd: usize, msg: u32, w: usize, l: is
     ffi_guard!(CHANNEL, "SendMessageW", 0, { send(hwnd, msg, w, l) })
 }
 
+/// Thread qui pompe `PeekMessage` (cible des touches synthétiques).
+static LAST_PEEK_TID: AtomicU32 = AtomicU32::new(0);
+
 fn post_to(tid: u32, hwnd: usize, msg: u32, w: usize, l: isize) {
     let q = queue_for(tid);
     q.msgs.lock().push_back(Msg {
@@ -687,6 +690,27 @@ pub(super) extern "win64" fn PostMessageW(hwnd: usize, msg: u32, w: usize, l: is
     ffi_guard!(CHANNEL, "PostMessageW", WIN_FALSE, {
         post_message(hwnd, msg, w, l)
     })
+}
+
+/// Injecte une touche clavier hôte dans la file Win32 du thread qui pompe les
+/// messages (l'UI du titre peut lire `PeekMessage` plutôt que GameInput).
+pub(crate) fn post_key_event(vk: u8, scan: u32, down: bool) {
+    let tid = match LAST_PEEK_TID.load(Ordering::Relaxed) {
+        0 => current_tid(),
+        tid => tid,
+    };
+    let extended = scan & 0xE000 != 0;
+    let mut lparam = ((scan & 0xFF) as isize) << 16;
+    if extended {
+        lparam |= 1 << 24;
+    }
+    if down {
+        lparam |= 1;
+    } else {
+        lparam |= 0xC000_0001u32 as isize;
+    }
+    let msg = if down { WM_KEYDOWN } else { WM_KEYUP };
+    post_to(tid, 0, msg, usize::from(vk), lparam);
 }
 
 pub(super) extern "win64" fn PostThreadMessageW(tid: u32, msg: u32, w: usize, l: isize) -> WinBool {
@@ -756,6 +780,7 @@ fn peek_message(out: *mut Msg, hwnd: usize, min: u32, max: u32, flags: u32) -> W
         set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return WIN_FALSE;
     }
+    LAST_PEEK_TID.store(current_tid(), Ordering::Relaxed);
     match take_message(hwnd, min, max, (flags & PM_REMOVE) != 0) {
         Some(m) => {
             write_out(out, m);

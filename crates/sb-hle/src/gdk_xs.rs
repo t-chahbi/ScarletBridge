@@ -19,7 +19,7 @@ use sb_common::abi::{
     E_INVALIDARG, E_NOTIMPL, E_POINTER, HResult, S_OK, WIN_FALSE, WIN_TRUE, WinBool,
 };
 use sb_common::{ffi_guard, sb_debug, sb_info, sb_stub, sb_trace, sb_warn};
-use sb_gpu::{GamepadSnapshot, GpuContext, Sdl3Lib, UnifiedMemoryManager};
+use sb_gpu::{GamepadSnapshot, GpuContext, KeySnapshot, Sdl3Lib, UnifiedMemoryManager};
 use sb_loader::{ImportSymbol, init_thread_teb, module_manager};
 use sb_runtime::profile::LocalUserProfile;
 
@@ -925,6 +925,8 @@ extern "win64" fn curl_multi_cleanup(handle: *mut c_void) -> i32 {
 
 /// `GameInputKindGamepad` (valeur de l'enum public `GameInputKind`).
 const GAMEINPUT_KIND_GAMEPAD: u32 = 0x0004_0000;
+/// `GameInputKindKeyboard` (valeur de l'enum public `GameInputKind`).
+const GAMEINPUT_KIND_KEYBOARD: u32 = 0x0000_0010;
 /// `GameInputDeviceStatus::Connected`.
 const GAMEINPUT_DEVICE_CONNECTED: u32 = 0x0000_0001;
 /// `GameInputDeviceStatus::InputEnabled`.
@@ -965,8 +967,32 @@ struct GameInputReadingVtbl {
 #[repr(C)]
 struct GameInputReadingObject {
     header: ComHeader,
+    kind: u32,
     state: GameInputGamepadState,
+    keys: Vec<GameInputKeyState>,
+    sequence: u64,
     timestamp: u64,
+}
+
+/// `GameInputKeyState` (12 octets, `GameInput.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GameInputKeyState {
+    scan_code: u32,
+    code_point: u32,
+    virtual_key: u8,
+    is_dead_key: bool,
+}
+
+impl From<KeySnapshot> for GameInputKeyState {
+    fn from(k: KeySnapshot) -> Self {
+        Self {
+            scan_code: k.scan_code,
+            code_point: k.code_point,
+            virtual_key: k.virtual_key,
+            is_dead_key: false,
+        }
+    }
 }
 
 extern "win64" fn gi_noop() -> HResult {
@@ -981,15 +1007,23 @@ extern "win64" fn gi_reading_qi(
     com_query_interface_list("IGameInputReading", this, riid, ppv, &[])
 }
 
-extern "win64" fn gi_reading_get_kind(_this: *mut GameInputReadingObject) -> u32 {
-    GAMEINPUT_KIND_GAMEPAD
+extern "win64" fn gi_reading_get_kind(this: *mut GameInputReadingObject) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` valide.
+    unsafe { (*this).kind }
 }
 
 extern "win64" fn gi_reading_get_sequence(
-    _this: *mut GameInputReadingObject,
+    this: *mut GameInputReadingObject,
     _input_kind: u32,
 ) -> u64 {
-    0
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` valide.
+    unsafe { (*this).sequence }
 }
 
 extern "win64" fn gi_reading_get_timestamp(this: *mut GameInputReadingObject) -> u64 {
@@ -1001,12 +1035,58 @@ extern "win64" fn gi_reading_get_timestamp(this: *mut GameInputReadingObject) ->
 }
 
 extern "win64" fn gi_reading_get_device(
-    _this: *mut GameInputReadingObject,
+    this: *mut GameInputReadingObject,
     out_device: *mut *mut c_void,
 ) {
     if !out_device.is_null() {
+        let keyboard = !this.is_null() && {
+            // SAFETY: `this` valide.
+            unsafe { (*this).kind & GAMEINPUT_KIND_KEYBOARD != 0 }
+        };
         // SAFETY: `out_device` non-nul ; pointe vers le device « agrégé » partagé du HLE.
-        unsafe { *out_device = shared_gameinput_device() };
+        unsafe {
+            *out_device = if keyboard {
+                shared_keyboard_device()
+            } else {
+                shared_gameinput_device()
+            };
+        }
+    }
+}
+
+extern "win64" fn gi_reading_get_key_count(this: *mut GameInputReadingObject) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` valide.
+    unsafe { (*this).keys.len() as u32 }
+}
+
+extern "win64" fn gi_reading_get_key_state(
+    this: *mut GameInputReadingObject,
+    count: u32,
+    out_state: *mut GameInputKeyState,
+) -> u32 {
+    if this.is_null() || out_state.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` valide ; le titre fournit `count` entrées dans `out_state`.
+    unsafe {
+        let keys = &(*this).keys;
+        let n = keys.len().min(count as usize);
+        if n != 0 {
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed).is_multiple_of(1000) {
+                sb_debug!(
+                    "gameinput",
+                    "GetKeyState(count={count}) -> {n} touche(s), vk={:#x} scan={:#x}",
+                    keys[0].virtual_key,
+                    keys[0].scan_code
+                );
+            }
+        }
+        ptr::copy_nonoverlapping(keys.as_ptr(), out_state, n);
+        n as u32
     }
 }
 
@@ -1034,8 +1114,10 @@ const fn build_gi_reading_vtbl() -> GameInputReadingVtbl {
     slots[4] = vslot(gi_reading_get_sequence as *const c_void); // GetSequenceNumber (u64 → 0)
     slots[5] = vslot(gi_reading_get_timestamp as *const c_void); // GetTimestamp
     slots[6] = vslot(gi_reading_get_device as *const c_void); // GetDevice
-    // slots 7..21 : GetRawReport / compteurs et états controller/switch/key/mouse/touch/
-    //              motion/arcade/flight → gi_noop (0 / false)
+    // slots 7..13 : GetRawReport / états controller et switch → gi_noop.
+    slots[14] = vslot(gi_reading_get_key_count as *const c_void); // GetKeyCount
+    slots[15] = vslot(gi_reading_get_key_state as *const c_void); // GetKeyState
+    // slots 16..21 : mouse / touch / motion / arcade / flight → gi_noop (0 / false)
     slots[22] = vslot(gi_reading_get_gamepad_state as *const c_void); // GetGamepadState
     // slots 23..24 : GetRacingWheelState / GetUiNavigationState → gi_noop (false)
     GameInputReadingVtbl { slots }
@@ -1045,7 +1127,7 @@ static GI_READING_VTBL: GameInputReadingVtbl = build_gi_reading_vtbl();
 
 /// Construit une lecture de manette fraîche à partir de l'état SDL3 courant et la « fuit »
 /// volontairement (le titre en devient propriétaire ; `Release` est un no-op dans le HLE,
-/// voir [`ComHeader::release`]).
+/// voir [`ComHeader::release`]). Utilisé par les tests et les lectures ponctuelles.
 fn gi_poll_reading() -> *mut c_void {
     gi_build_reading(
         Sdl3Lib::load()
@@ -1054,9 +1136,17 @@ fn gi_poll_reading() -> *mut c_void {
     )
 }
 
-/// Construit une `IGameInputReading` (Box allouée, jamais libérée) depuis un instantané.
-fn gi_build_reading(snap: GamepadSnapshot) -> *mut c_void {
-    let state = GameInputGamepadState {
+fn gi_auto_press_a_ms() -> Option<u64> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("SB_AUTO_PRESS_A_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    })
+}
+
+fn gamepad_state_of(snap: GamepadSnapshot) -> GameInputGamepadState {
+    GameInputGamepadState {
         buttons: snap.buttons_mask,
         left_trigger: snap.left_trigger as f32,
         right_trigger: snap.right_trigger as f32,
@@ -1064,10 +1154,120 @@ fn gi_build_reading(snap: GamepadSnapshot) -> *mut c_void {
         left_thumbstick_y: snap.left_thumb_y as f32,
         right_thumbstick_x: snap.right_thumb_x as f32,
         right_thumbstick_y: snap.right_thumb_y as f32,
-    };
+    }
+}
+
+/// Lecture courante pour le type demandé, mise à jour en place : le titre sonde
+/// des centaines de milliers de fois par seconde, allouer à chaque appel ferait
+/// exploser la mémoire.
+fn gi_poll_reading_kind(input_kind: u32) -> *mut c_void {
+    static GAMEPAD: OnceLock<usize> = OnceLock::new();
+    static KEYBOARD: OnceLock<usize> = OnceLock::new();
+    static UPDATE: Mutex<()> = Mutex::new(());
+
+    let keyboard =
+        input_kind & GAMEINPUT_KIND_KEYBOARD != 0 && input_kind & GAMEINPUT_KIND_GAMEPAD == 0;
+    {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let bit: u64 = if keyboard { 2 } else { 1 };
+        let before = SEEN.fetch_or(bit, Ordering::Relaxed);
+        if before & bit == 0 {
+            sb_debug!(
+                "gameinput",
+                "première lecture demandée : kind={input_kind:#x} (clavier={keyboard})"
+            );
+        }
+    }
+    let cell = if keyboard { &KEYBOARD } else { &GAMEPAD };
+    let addr = *cell.get_or_init(|| {
+        let kind = if keyboard {
+            GAMEINPUT_KIND_KEYBOARD | GAMEINPUT_KIND_GAMEPAD
+        } else {
+            GAMEINPUT_KIND_GAMEPAD
+        };
+        Box::into_raw(Box::new(GameInputReadingObject {
+            header: ComHeader::new((&raw const GI_READING_VTBL).cast()),
+            kind,
+            state: GameInputGamepadState::default(),
+            keys: Vec::new(),
+            sequence: 0,
+            timestamp: 0,
+        })) as usize
+    });
+    let _guard = UPDATE.lock();
+    // SAFETY: objet alloué ci-dessus, jamais libéré, et les mises à jour sont
+    // sérialisées par `UPDATE`.
+    let reading = unsafe { &mut *(addr as *mut GameInputReadingObject) };
+    reading.sequence = reading.sequence.wrapping_add(1);
+    reading.timestamp = gi_now_us();
+    let sdl = Sdl3Lib::load();
+    if keyboard {
+        reading.keys = sdl
+            .map(|s| s.pressed_keys())
+            .unwrap_or_default()
+            .into_iter()
+            .map(GameInputKeyState::from)
+            .collect();
+        // Le titre interroge la lecture clavier mais son UI peut lire aussi
+        // `GetGamepadState` (Entrée y est mappée sur A).
+        reading.state = gamepad_state_of(sdl.map(|s| s.poll_primary_gamepad()).unwrap_or_default());
+        // Fronts clavier → messages Win32 (WM_KEYDOWN/UP), au cas où l'UI du
+        // titre pompe `PeekMessageA` au lieu de GameInput.
+        let current: HashMap<u32, u8> = reading
+            .keys
+            .iter()
+            .map(|k| (k.scan_code, k.virtual_key))
+            .collect();
+        {
+            let mut last = GI_LAST_KEYS.lock();
+            for (&scan, &vk) in current.iter() {
+                if !last.contains_key(&scan) {
+                    crate::kernel_ext::post_guest_key_event(vk, scan, true);
+                }
+            }
+            for (&scan, &vk) in last.iter() {
+                if !current.contains_key(&scan) {
+                    crate::kernel_ext::post_guest_key_event(vk, scan, false);
+                }
+            }
+            *last = current;
+        }
+        if let Some(k) = reading.keys.first() {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(300) {
+                sb_debug!(
+                    "gameinput",
+                    "lecture clavier : {} touche(s), 1re vk={:#x} scan={:#x}",
+                    reading.keys.len(),
+                    k.virtual_key,
+                    k.scan_code
+                );
+            }
+        }
+    } else {
+        reading.state = gamepad_state_of(sdl.map(|s| s.poll_primary_gamepad()).unwrap_or_default());
+        if let Some(ms) = gi_auto_press_a_ms() {
+            let start = ms.saturating_mul(1000);
+            let now = gi_now_us();
+            if now >= start && now < start.saturating_add(250_000) {
+                reading.state.buttons |= 0x0004;
+            }
+        }
+        reading.keys.clear();
+    }
+    addr as *mut c_void
+}
+
+/// Construit une `IGameInputReading` (Box allouée, jamais libérée) depuis un instantané.
+fn gi_build_reading(snap: GamepadSnapshot) -> *mut c_void {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
     let reading = Box::new(GameInputReadingObject {
         header: ComHeader::new((&raw const GI_READING_VTBL).cast()),
-        state,
+        kind: GAMEINPUT_KIND_GAMEPAD,
+        state: gamepad_state_of(snap),
+        keys: Vec::new(),
+        sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed),
         timestamp: gi_now_us(),
     });
     Box::into_raw(reading).cast()
@@ -1093,22 +1293,41 @@ extern "win64" fn gi_get_current_timestamp(_this: *mut GameInputObject) -> u64 {
 
 extern "win64" fn gi_get_current_reading(
     _this: *mut GameInputObject,
-    _input_kind: u32,
+    input_kind: u32,
     _device: *mut c_void,
     out_reading: *mut *mut c_void,
 ) -> HResult {
     if out_reading.is_null() {
         return E_POINTER;
     }
+    // Diagnostic : le titre sonde-t-il l'entrée ? (état du pad SDL3)
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    let snap = Sdl3Lib::load()
+        .map(|s| s.poll_primary_gamepad())
+        .unwrap_or_default();
+    if n == 1 || (snap.buttons_mask != 0 && n.is_multiple_of(1000)) {
+        sb_debug!(
+            "gameinput",
+            "GetCurrentReading #{n} -> connected={} buttons={:#x} lt={:.2} rt={:.2}",
+            snap.connected,
+            snap.buttons_mask,
+            snap.left_trigger,
+            snap.right_trigger
+        );
+    }
     // SAFETY: `out_reading` vérifié non-nul.
     unsafe {
-        *out_reading = gi_poll_reading();
+        *out_reading = gi_poll_reading_kind(input_kind);
     }
     S_OK
 }
 
-/// `GetNextReading` : dans le HLE, il n'y a pas de file de lectures ; on renvoie toujours
-/// l'état courant le plus récent (même sémantique de poll que `GetCurrentReading`).
+/// `GAMEINPUT_E_READING_NOT_FOUND` (0x838A0007) : aucune lecture plus récente/ancienne.
+const GAMEINPUT_E_READING_NOT_FOUND: HResult = 0x838A_0007_u32 as i32;
+
+/// `GetNextReading` : sans file historique de lectures, aucune lecture n'est plus récente
+/// que `reference` (renvoyer `S_OK` en boucle bloquerait les `while (SUCCEEDED(GetNextReading))`).
 extern "win64" fn gi_get_next_reading(
     _this: *mut GameInputObject,
     _reference: *mut c_void,
@@ -1116,7 +1335,13 @@ extern "win64" fn gi_get_next_reading(
     _device: *mut c_void,
     out_reading: *mut *mut c_void,
 ) -> HResult {
-    gi_get_current_reading(_this, _input_kind, _device, out_reading)
+    if !out_reading.is_null() {
+        // SAFETY: `out_reading` vérifié non-nul.
+        unsafe {
+            *out_reading = ptr::null_mut();
+        }
+    }
+    GAMEINPUT_E_READING_NOT_FOUND
 }
 
 extern "win64" fn gi_get_previous_reading(
@@ -1126,7 +1351,13 @@ extern "win64" fn gi_get_previous_reading(
     _device: *mut c_void,
     out_reading: *mut *mut c_void,
 ) -> HResult {
-    gi_get_current_reading(_this, _input_kind, _device, out_reading)
+    if !out_reading.is_null() {
+        // SAFETY: `out_reading` vérifié non-nul.
+        unsafe {
+            *out_reading = ptr::null_mut();
+        }
+    }
+    GAMEINPUT_E_READING_NOT_FOUND
 }
 
 extern "win64" fn gi_get_temporal_reading(
@@ -1156,6 +1387,9 @@ struct GiReadingCallback {
 static GI_READING_CALLBACKS: LazyLock<Mutex<HashMap<u64, GiReadingCallback>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static GI_NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+/// Dernier état clavier, pour poster les fronts down/up dans la file Win32.
+static GI_LAST_KEYS: LazyLock<Mutex<HashMap<u32, u8>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Empreinte d'un état de manette (boutons + axes quantifiés sur 16 bits) pour ne notifier
 /// les callbacks de lecture que lorsqu'une valeur change réellement, comme `Dispatch` natif.
@@ -1219,23 +1453,102 @@ extern "win64" fn gi_register_reading_callback(
     })
 }
 
-/// Callback d'appareil : stub — le HLE ne notifie pas les (dé)connexions à chaud ; il accepte
-/// l'enregistrement et fournit un jeton inerte.
+type GiDeviceCallbackFn = unsafe extern "win64" fn(u64, *mut c_void, *mut c_void, u64, u32, u32);
+
+/// Callback d'appareil : comme la console, l'énumération signale immédiatement
+/// les appareils déjà présents (le titre ne sonde l'entrée qu'après cela).
 extern "win64" fn gi_register_device_callback(
     _this: *mut GameInputObject,
-    _device: *mut c_void,
-    _input_kind: u32,
-    _status_filter: u32,
-    _enumeration_kind: u32,
-    _context: *mut c_void,
-    _callback: usize,
+    device: *mut c_void,
+    input_kind: u32,
+    status_filter: u32,
+    enumeration_kind: u32,
+    context: *mut c_void,
+    callback: usize,
     out_token: *mut u64,
 ) -> HResult {
-    if !out_token.is_null() {
-        // SAFETY: `out_token` non-nul.
-        unsafe { *out_token = GI_NEXT_TOKEN.fetch_add(1, Ordering::AcqRel) };
-    }
-    S_OK
+    ffi_guard!("gameinput", "RegisterDeviceCallback", E_INVALIDARG, {
+        if callback == 0 {
+            return E_INVALIDARG;
+        }
+        if !device.is_null() {
+            // Filtrage par appareil : un seul appareil agrégé côté HLE.
+            return S_OK;
+        }
+        let token = GI_NEXT_TOKEN.fetch_add(1, Ordering::AcqRel);
+        if !out_token.is_null() {
+            // SAFETY: `out_token` non-nul.
+            unsafe { *out_token = token };
+        }
+        sb_info!(
+            "gameinput",
+            "RegisterDeviceCallback(kind={input_kind:#x}, filter={status_filter:#x}, enum={enumeration_kind}) -> token {token}"
+        );
+        if std::env::var("SB_GI_NO_DEVICE_CALLBACK").ok().as_deref() == Some("1") {
+            return S_OK;
+        }
+        let status = gi_device_get_status(core::ptr::null_mut());
+        let wants_gamepad =
+            input_kind == 0 || input_kind & GAMEINPUT_KIND_GAMEPAD != 0 || input_kind == u32::MAX;
+        let wants_keyboard =
+            input_kind & GAMEINPUT_KIND_KEYBOARD != 0 && input_kind & GAMEINPUT_KIND_GAMEPAD == 0;
+        let wants_connected = status_filter == 0
+            || status_filter & (GAMEINPUT_DEVICE_CONNECTED | GAMEINPUT_DEVICE_INPUT_ENABLED) != 0;
+        let keyboard_disabled =
+            std::env::var("SB_GI_NO_KEYBOARD_DEVICE").ok().as_deref() == Some("1");
+        if enumeration_kind != 0
+            && (wants_gamepad || (wants_keyboard && !keyboard_disabled))
+            && wants_connected
+            && status & GAMEINPUT_DEVICE_CONNECTED != 0
+        {
+            let cb: GiDeviceCallbackFn = unsafe { core::mem::transmute(callback) };
+            let keyboard_as_gamepad =
+                std::env::var("SB_GI_KEYBOARD_AS_GAMEPAD").ok().as_deref() == Some("1");
+            let dev = if wants_keyboard && !keyboard_as_gamepad {
+                shared_keyboard_device()
+            } else {
+                shared_gameinput_device()
+            };
+            let ts = gi_now_us();
+            // Le titre change de chemin de boot s'il voit une manette trop tôt
+            // (frames noires, pas d'intro). On laisse donc le boot/vidéo démarrer
+            // avant de livrer l'énumération ; la valeur est réglable.
+            let delay_ms = std::env::var("SB_GI_DEVICE_DELAY_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(8000);
+            sb_info!(
+                "gameinput",
+                "device callback {token:#x} : device connecté livré dans {delay_ms} ms (enum={enumeration_kind})"
+            );
+            let invoke = {
+                let (ctx, dev_addr) = (context as usize, dev as usize);
+                move || {
+                    // SAFETY: pointeurs valides pour la durée du processus (device
+                    // agrégé immortel, contexte fourni par le titre).
+                    unsafe {
+                        cb(
+                            token,
+                            ctx as *mut c_void,
+                            dev_addr as *mut c_void,
+                            ts,
+                            GAMEINPUT_DEVICE_CONNECTED,
+                            0,
+                        )
+                    };
+                }
+            };
+            if delay_ms == 0 {
+                invoke();
+            } else {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    invoke();
+                });
+            }
+        }
+        S_OK
+    })
 }
 
 extern "win64" fn gi_register_system_button_callback(
@@ -1393,6 +1706,7 @@ struct GameInputDeviceVtbl {
 #[repr(C)]
 struct GameInputDeviceObject {
     header: ComHeader,
+    keyboard: bool,
 }
 
 /// `GameInputUsage` / `GameInputVersion` (dispositions ABI `GameInput.h`).
@@ -1415,6 +1729,7 @@ struct GiVersion {
 /// `GameInputDeviceInfo` (disposition ABI `GameInput.h`). Les champs pointeurs sont stockés en
 /// `usize` (0 = NULL) pour que la structure reste constructible dans une `static` Sync.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct GiDeviceInfo {
     info_size: u32,
     vendor_id: u16,
@@ -1471,6 +1786,21 @@ const GI_DEVICE_CAP_WIRELESS: u32 = 0x10;
 const GI_SYSTEM_BUTTON_GUIDE: u32 = 0x1;
 const GI_SYSTEM_BUTTON_SHARE: u32 = 0x2;
 
+/// Identifiant `APP_LOCAL_DEVICE_ID` de la manette agrégée, partagé avec
+/// `XUserFindControllerForUserWithUiResult` pour que le titre associe la
+/// manette à l'utilisateur.
+pub(crate) const GI_GAMEPAD_DEVICE_ID: [u8; 32] = {
+    let mut id = [0u8; 32];
+    let src = *b"scarletbridge-pad";
+    let mut i = 0;
+    while i < src.len() {
+        id[i] = src[i];
+        i += 1;
+    }
+    id[31] = 1;
+    id
+};
+
 const _: () = {
     assert!(size_of::<GiDeviceInfo>() == 328);
     assert!(core::mem::offset_of!(GiDeviceInfo, usage) == 12);
@@ -1502,8 +1832,8 @@ static GI_DEVICE_INFO: GiDeviceInfo = GiDeviceInfo {
         build: 0,
         revision: 0,
     },
-    device_id: [0; 32],
-    device_root_id: [0; 32],
+    device_id: GI_GAMEPAD_DEVICE_ID,
+    device_root_id: GI_GAMEPAD_DEVICE_ID,
     device_family: GI_DEVICE_FAMILY_XBOX_ONE,
     capabilities: GI_DEVICE_CAP_WIRELESS,
     supported_input: GAMEINPUT_KIND_GAMEPAD,
@@ -1551,19 +1881,36 @@ extern "win64" fn gi_device_qi(
     com_query_interface_list("IGameInputDevice", this, riid, ppv, &[])
 }
 
-extern "win64" fn gi_device_get_info(_this: *mut GameInputDeviceObject) -> *const GiDeviceInfo {
+extern "win64" fn gi_device_get_info(this: *mut GameInputDeviceObject) -> *const GiDeviceInfo {
+    if !this.is_null() {
+        // SAFETY: `this` est un GameInputDeviceObject vivant.
+        if unsafe { (*this).keyboard } {
+            return keyboard_device_info();
+        }
+    }
     &raw const GI_DEVICE_INFO
 }
 
+fn keyboard_device_info() -> &'static GiDeviceInfo {
+    static INFO: std::sync::OnceLock<GiDeviceInfo> = std::sync::OnceLock::new();
+    INFO.get_or_init(|| {
+        let mut info = GI_DEVICE_INFO;
+        let mut id = [0u8; 32];
+        id[..17].copy_from_slice(b"scarletbridge-kbd");
+        id[31] = 2;
+        info.device_id = id;
+        info.device_root_id = id;
+        info.supported_input = GAMEINPUT_KIND_KEYBOARD;
+        info.supported_system_buttons = 0;
+        info.capabilities = 0;
+        info
+    })
+}
+
 extern "win64" fn gi_device_get_status(_this: *mut GameInputDeviceObject) -> u32 {
-    let connected = Sdl3Lib::load()
-        .map(|s| s.poll_primary_gamepad().connected)
-        .unwrap_or(false);
-    if connected {
-        GAMEINPUT_DEVICE_CONNECTED | GAMEINPUT_DEVICE_INPUT_ENABLED
-    } else {
-        0
-    }
+    // L'appareil agrégé du HLE existe toujours : sur console, la manette est
+    // présente dès le boot. L'état SDL3 sert seulement à remplir les lectures.
+    GAMEINPUT_DEVICE_CONNECTED | GAMEINPUT_DEVICE_INPUT_ENABLED
 }
 
 const fn build_gi_device_vtbl() -> GameInputDeviceVtbl {
@@ -1586,6 +1933,19 @@ fn shared_gameinput_device() -> *mut c_void {
     let p = *DEVICE.get_or_init(|| {
         Box::into_raw(Box::new(GameInputDeviceObject {
             header: ComHeader::new((&raw const GI_DEVICE_VTBL).cast()),
+            keyboard: false,
+        })) as usize
+    });
+    p as *mut c_void
+}
+
+/// Device clavier agrégé, pour les titres qui attendent aussi un clavier.
+fn shared_keyboard_device() -> *mut c_void {
+    static DEVICE: OnceLock<usize> = OnceLock::new();
+    let p = *DEVICE.get_or_init(|| {
+        Box::into_raw(Box::new(GameInputDeviceObject {
+            header: ComHeader::new((&raw const GI_DEVICE_VTBL).cast()),
+            keyboard: true,
         })) as usize
     });
     p as *mut c_void
@@ -1898,6 +2258,38 @@ static XMEM_STATE: LazyLock<Mutex<XmemState>> = LazyLock::new(|| {
         ..Default::default()
     })
 });
+
+/// Écrit `bytes` dans la page physique XMem identifiée par `pfn` (à l'offset `off`) via `pwrite`
+/// sur le `memfd` sous-jacent (toute vue `XMemMapPhysicalPages` en `MAP_SHARED` voit les données).
+/// Retourne `None` si `pfn` n'est pas un PFN XMem connu (repli VA brute pour les tests).
+pub(crate) fn xmem_write_physical_page(pfn: usize, off: usize, bytes: &[u8]) -> Option<bool> {
+    let (backing, frame_off) = {
+        let st = XMEM_STATE.lock();
+        let frame = st.frames.get(&pfn)?;
+        (Arc::clone(&frame.backing), frame.offset)
+    };
+    if off.saturating_add(bytes.len()) > 65_536 {
+        return Some(false);
+    }
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&backing.fd);
+    let mut written = 0usize;
+    while written < bytes.len() {
+        // SAFETY: `fd` est un `memfd` vivant (tenu par `backing`), `bytes` est valide.
+        let n = unsafe {
+            libc::pwrite(
+                fd,
+                bytes.as_ptr().add(written).cast(),
+                bytes.len() - written,
+                frame_off + (off + written) as i64,
+            )
+        };
+        if n <= 0 {
+            return Some(false);
+        }
+        written += n as usize;
+    }
+    Some(true)
+}
 
 /// Convertit une protection Win32 (+ bits graphiques/modificateurs masqués) en `PROT_*`.
 fn xmem_protect_to_posix(protect: u32) -> Option<i32> {
@@ -2895,6 +3287,68 @@ mod gameinput_tests {
     ) {
     }
 
+    static DEVICE_CALLBACK_HITS: AtomicUsize = AtomicUsize::new(0);
+    static DEVICE_CALLBACK_STATUS: AtomicU64 = AtomicU64::new(0);
+    static DEVICE_CALLBACK_DEVICE: AtomicUsize = AtomicUsize::new(0);
+
+    extern "win64" fn dummy_device_callback(
+        _token: u64,
+        _context: *mut c_void,
+        device: *mut c_void,
+        _timestamp: u64,
+        current: u32,
+        previous: u32,
+    ) {
+        DEVICE_CALLBACK_HITS.fetch_add(1, Ordering::SeqCst);
+        DEVICE_CALLBACK_STATUS.store(u64::from(current | (previous << 16)), Ordering::SeqCst);
+        DEVICE_CALLBACK_DEVICE.store(device as usize, Ordering::SeqCst);
+    }
+
+    /// L'énumération bloquante livre immédiatement l'appareil déjà présent
+    /// (sans cela, le titre ne démarre jamais sa boucle d'entrée).
+    #[test]
+    fn device_callback_reports_existing_devices() {
+        for kind in [GAMEINPUT_KIND_GAMEPAD, GAMEINPUT_KIND_KEYBOARD] {
+            let before = DEVICE_CALLBACK_HITS.load(Ordering::SeqCst);
+            let mut token = 0u64;
+            let hr = gi_register_device_callback(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                kind,
+                GAMEINPUT_DEVICE_CONNECTED,
+                2, // BlockingEnumeration
+                ptr::null_mut(),
+                dummy_device_callback as *const () as usize,
+                &mut token,
+            );
+            assert_eq!(hr, S_OK);
+            assert_ne!(token, 0);
+            assert_eq!(DEVICE_CALLBACK_HITS.load(Ordering::SeqCst), before + 1);
+            assert_eq!(
+                DEVICE_CALLBACK_STATUS.load(Ordering::SeqCst) as u32 & 0xFFFF,
+                GAMEINPUT_DEVICE_CONNECTED
+            );
+            assert_ne!(DEVICE_CALLBACK_DEVICE.load(Ordering::SeqCst), 0);
+        }
+        // Aucune énumération demandée : pas de rappel.
+        let before = DEVICE_CALLBACK_HITS.load(Ordering::SeqCst);
+        let mut token = 0u64;
+        assert_eq!(
+            gi_register_device_callback(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                GAMEINPUT_KIND_GAMEPAD,
+                GAMEINPUT_DEVICE_CONNECTED,
+                0,
+                ptr::null_mut(),
+                dummy_device_callback as *const () as usize,
+                &mut token,
+            ),
+            S_OK
+        );
+        assert_eq!(DEVICE_CALLBACK_HITS.load(Ordering::SeqCst), before);
+    }
+
     /// La disposition ABI de `GameInputGamepadState` doit suivre `GameInput.h` (28 octets).
     #[test]
     fn gamepad_state_layout_matches_gameinput_h() {
@@ -2945,6 +3399,55 @@ mod gameinput_tests {
         assert_eq!(GI_VTBL.slots[13].0, gi_unregister_callback as *const c_void);
         assert_eq!(GI_VTBL.slots[14].0, gi_create_dispatcher as *const c_void);
         assert_eq!(GI_VTBL.slots[21].0, gi_set_focus_policy as *const c_void);
+    }
+
+    /// `GetNextReading` et `GetPreviousReading` doivent renvoyer `GAMEINPUT_E_READING_NOT_FOUND`
+    /// afin d'éviter toute boucle infinie `while (SUCCEEDED(GetNextReading(...)))`.
+    #[test]
+    fn gameinput_next_and_prev_reading_return_not_found() {
+        let mut out = 0x1234usize as *mut c_void;
+        let hr = gi_get_next_reading(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            GAMEINPUT_KIND_GAMEPAD,
+            ptr::null_mut(),
+            &mut out,
+        );
+        assert_eq!(hr, GAMEINPUT_E_READING_NOT_FOUND);
+        assert!(out.is_null());
+
+        let mut out = 0x5678usize as *mut c_void;
+        let hr = gi_get_previous_reading(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            GAMEINPUT_KIND_GAMEPAD,
+            ptr::null_mut(),
+            &mut out,
+        );
+        assert_eq!(hr, GAMEINPUT_E_READING_NOT_FOUND);
+        assert!(out.is_null());
+    }
+
+    /// Une lecture clavier expose le bon kind, le bon device et `GetKeyState`.
+    #[test]
+    fn keyboard_reading_kind_device_and_keys() {
+        let r = gi_poll_reading_kind(GAMEINPUT_KIND_KEYBOARD) as *mut GameInputReadingObject;
+        assert!(!r.is_null());
+        assert_ne!(gi_reading_get_kind(r) & GAMEINPUT_KIND_KEYBOARD, 0);
+        assert_ne!(gi_reading_get_kind(r) & GAMEINPUT_KIND_GAMEPAD, 0);
+        let mut dev = ptr::null_mut();
+        gi_reading_get_device(r, &mut dev);
+        assert_eq!(dev as usize, shared_keyboard_device() as usize);
+        let mut keys = [GameInputKeyState::default(); 8];
+        let n = gi_reading_get_key_state(r, 8, keys.as_mut_ptr());
+        assert!(n <= 8);
+        let mut pad = GameInputGamepadState::default();
+        assert_eq!(gi_reading_get_gamepad_state(r, &mut pad), 1);
+        // La lecture manette garde le device manette.
+        let g = gi_poll_reading_kind(GAMEINPUT_KIND_GAMEPAD) as *mut GameInputReadingObject;
+        assert_eq!(gi_reading_get_kind(g), GAMEINPUT_KIND_GAMEPAD);
+        gi_reading_get_device(g, &mut dev);
+        assert_eq!(dev as usize, shared_gameinput_device() as usize);
     }
 
     /// Une lecture construite depuis un instantané doit restituer l'état (kind, boutons, axes).

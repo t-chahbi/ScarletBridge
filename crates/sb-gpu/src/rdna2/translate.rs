@@ -116,6 +116,10 @@ pub struct TranslateConfig {
     /// ressource déclarés devient une table, dans l'ordre de première utilisation (voir
     /// [`ProgramInfo::inferred_tables`]).
     pub infer_tables: Option<InferTables>,
+    /// Offset de base (en dwords dans `user_data_binding`) d'une table de strides dynamiques
+    /// indexée par `binding` (`user_data[base + binding]`) pour les accès `idxen` : si non nul
+    /// à l'exécution, remplace le stride statique du `ResourceKind::Buffer`.
+    pub dynamic_stride_base: Option<u32>,
 }
 
 /// Paramètres d'attribution des liaisons des tables inférées par l'usage.
@@ -157,6 +161,7 @@ impl TranslateConfig {
             buffer_sizes: Vec::new(),
             tables: Vec::new(),
             infer_tables: None,
+            dynamic_stride_base: None,
         }
     }
 }
@@ -220,6 +225,16 @@ pub struct ProgramInfo {
     /// Tables inférées par l'usage (`TranslateConfig::infer_tables`), dans l'ordre de première
     /// utilisation.
     pub inferred_tables: Vec<DescriptorTable>,
+    /// Échantillonneurs statiques (`S#`) construits en constantes dans des SGPR (`s_mov_b32/b64`).
+    pub inline_samplers: Vec<InlineSamplerUse>,
+}
+
+/// Échantillonneur statique `S#` (4 dwords matériels) construit en ligne dans les SGPR.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineSamplerUse {
+    pub words: [u32; 4],
+    pub set: u32,
+    pub binding: u32,
 }
 
 /// Entrée de table de descripteurs utilisée par le programme.
@@ -322,6 +337,12 @@ pub(crate) struct Tr<'a> {
     pub table_ranges: Vec<TableRange>,
     /// Dernière instruction qui a écrit chaque SGPR (messages d'erreur).
     pub last_writer: BTreeMap<u8, &'static str>,
+    /// `true` si l'alias stocké dans `sgpr_alias[d]` provient d'un user-SGPR non écrit au moment
+    /// de la copie (ex. `s_mov_b32 s10, s11 ; s_mov_b32 s11, 0` où `s11` est écrasé après copie).
+    pub sgpr_alias_fresh_user: BTreeMap<u8, bool>,
+    /// Valeurs constantes 32 bits connues dans chaque SGPR (`s_mov_b32/b64`/`s_movk_i32`
+    /// immédiats) : permet de résoudre les échantillonneurs statiques `S#` construits en ligne.
+    pub sgpr_const: BTreeMap<u8, u32>,
     pub cur_name: &'static str,
     pub interface: Vec<u32>,
     builtins: BTreeMap<BuiltinIn, u32>,
@@ -364,6 +385,8 @@ impl<'a> Tr<'a> {
             ptr_loaded: BTreeMap::new(),
             table_ranges: Vec::new(),
             last_writer: BTreeMap::new(),
+            sgpr_alias_fresh_user: BTreeMap::new(),
+            sgpr_const: BTreeMap::new(),
             cur_name: "",
             interface: Vec::new(),
             builtins: BTreeMap::new(),
@@ -787,7 +810,16 @@ impl<'a> Tr<'a> {
             .filter(|(k, r)| {
                 let k = **k;
                 let (a, b) = (usize::from(k), usize::from(k) + usize::from(r.size));
-                a < first + width && first < b
+                if !(a < first + width && first < b) {
+                    return false;
+                }
+                // Un V# dont seuls les mots 1..3 (stride/taille/format) sont retouchés en place
+                // (ex. `s_and_b32 s[k+1], s[k+1], 0xc000ffff` pour annuler le stride matériel)
+                // garde son adresse de base intacte en `s[k]`.
+                if matches!(r.kind, ResourceKind::Buffer { .. }) && first > a {
+                    return false;
+                }
+                true
             })
             .map(|(&k, _)| k)
             .collect();
@@ -797,8 +829,10 @@ impl<'a> Tr<'a> {
         for k in first..first + width {
             if let Ok(k8) = u8::try_from(k) {
                 self.sgpr_alias.remove(&k8);
+                self.sgpr_alias_fresh_user.remove(&k8);
                 self.desc_words.remove(&k8);
                 self.ptr_loaded.remove(&k8);
+                self.sgpr_const.remove(&k8);
                 self.last_writer.insert(k8, self.cur_name);
             }
         }
@@ -955,7 +989,7 @@ impl<'a> Tr<'a> {
         self.spv.emit(65, pt, &[var, zero, idx.id])
     }
 
-    fn user_data_word(&mut self, i: u32) -> TResult<Val> {
+    pub(crate) fn user_data_word(&mut self, i: u32) -> TResult<Val> {
         let Some((set, binding)) = self.cfg.user_data_binding else {
             return Err(TranslateError::Config(
                 "SgprInit::UserData sans user_data_binding".into(),

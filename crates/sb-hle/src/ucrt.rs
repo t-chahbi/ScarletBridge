@@ -54,6 +54,9 @@ pub fn exports() -> HashMap<&'static str, usize> {
     reg!("_initterm_e", _initterm_e);
     reg!("_crt_atexit", _crt_atexit);
     reg!("_initialize_onexit_table", _initialize_onexit_table);
+    reg!("_execute_onexit_table", _execute_onexit_table);
+    reg!("_seh_filter_dll", _seh_filter_dll);
+    reg!("__std_type_info_destroy_list", __std_type_info_destroy_list);
     reg!("_register_onexit_function", _register_onexit_function);
     reg!(
         "_register_thread_local_exe_atexit_callback",
@@ -432,6 +435,16 @@ extern "win64" fn _initialize_onexit_table(table: *mut [usize; 3]) -> i32 {
 extern "win64" fn _register_onexit_function(_table: *mut c_void, _func: usize) -> i32 {
     0
 }
+
+extern "win64" fn _execute_onexit_table(_table: *mut c_void) -> i32 {
+    0
+}
+
+extern "win64" fn _seh_filter_dll(_xcptnum: u32, _pxcptinfoptrs: *mut c_void) -> i32 {
+    0 // EXCEPTION_CONTINUE_SEARCH
+}
+
+extern "win64" fn __std_type_info_destroy_list(_root: *mut c_void) {}
 
 extern "win64" fn _register_thread_local_exe_atexit_callback(_cb: usize) {}
 

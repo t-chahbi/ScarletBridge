@@ -855,8 +855,13 @@ struct SharedD3D12State {
     renderer: Mutex<VulkanRenderer>,
     // Garde la fenêtre SDL3 vivante pour la durée du swapchain si non-headless.
     sdl_window: Mutex<Option<Sdl3Window>>,
+    window_init_attempted: AtomicBool,
     // Table des descripteurs SRV/CBV indexée par handle CPU/GPU D3D12.
     descriptors: Mutex<HashMap<usize, DescriptorBinding>>,
+    // Table des descripteurs RTV (handle CPU D3D12 -> `(resource_ptr, width, height)`).
+    rtv_map: Mutex<HashMap<usize, (usize, u32, u32)>>,
+    // Index `fixed_addr & !0xFF -> clé OffscreenTarget` pour le render-to-texture GPU→GPU.
+    rt_addr_to_key: Mutex<HashMap<usize, u64>>,
     /// Images créées par le bridge pour les T# du chemin natif RDNA 2.
     native_images: native::ImageCache,
     // Cadencement d'images console (`SetFrameIntervalX` / `WaitFrameEventX` / `PresentX`).
@@ -876,7 +881,10 @@ impl SharedD3D12State {
         Self {
             renderer: Mutex::new(renderer),
             sdl_window: Mutex::new(None),
+            window_init_attempted: AtomicBool::new(false),
             descriptors: Mutex::new(HashMap::new()),
+            rtv_map: Mutex::new(HashMap::new()),
+            rt_addr_to_key: Mutex::new(HashMap::new()),
             native_images: Mutex::new(HashMap::new()),
             frame_interval_us: AtomicU32::new(16_667),
             present_count: AtomicU64::new(0),
@@ -897,6 +905,57 @@ impl SharedD3D12State {
 
 fn is_headless() -> bool {
     cfg!(test) || std::env::var("SB_HEADLESS").ok().as_deref() == Some("1")
+}
+
+/// Ouvre une fenêtre SDL3/Wayland et l'attache au `VulkanRenderer` si ce n'est pas déjà fait
+/// (mode graphique non headless). Utilisé à la fois par `CreateSwapChain*` (DXGI) et par
+/// `ID3D12CommandQueue::PresentX` (titres natifs Xbox Series X sans swapchain DXGI).
+fn ensure_sdl_window_attached(
+    shared: &SharedD3D12State,
+    renderer: &mut VulkanRenderer,
+    width: u32,
+    height: u32,
+    title: &str,
+) {
+    if is_headless()
+        || !renderer.gpu.caps.has_swapchain
+        || shared.window_init_attempted.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    if let Some(win) = Sdl3Window::new(title, width, height)
+        && let Some(surface) = win.create_vulkan_surface(renderer.gpu.instance.handle())
+    {
+        if (renderer.width != width || renderer.height != height)
+            && let Err(err) = renderer.resize(width, height)
+        {
+            sb_warn!(CHANNEL, "resize VulkanRenderer({width}x{height}): {err}");
+        }
+        if let Err(err) = renderer.attach_surface(surface) {
+            sb_warn!(CHANNEL, "attach_surface Wayland: {err}");
+        } else {
+            sb_info!(
+                CHANNEL,
+                "fenêtre Wayland SDL3 attachée ({width}x{height}) : '{title}'"
+            );
+            *shared.sdl_window.lock() = Some(win);
+        }
+    }
+}
+
+/// Pompe les événements SDL3 (clavier / fermeture de fenêtre) sur la fenêtre attachée.
+fn pump_sdl_window_events(shared: &SharedD3D12State) {
+    let should_exit = {
+        let mut guard = shared.sdl_window.lock();
+        match guard.as_mut() {
+            Some(win) => !win.poll_events(),
+            None => false,
+        }
+    };
+    if should_exit {
+        sb_info!(CHANNEL, "fermeture demandée par la fenêtre SDL3 — arrêt");
+        std::process::exit(0);
+    }
 }
 
 // ==================== Objets COM D3D12 ====================
@@ -1978,6 +2037,10 @@ struct D3D12PsoVtbl {
     slots: [VtblSlot; VT_PAD_LEN],
 }
 
+/// Sentinelle pour un PSO compute de repli (non compilé) ou natif RDNA 2 dans le chemin hérité
+/// `SetComputePipeline` : évite toute collision avec `compute_pipelines[0]`.
+const NO_COMPUTE_PIPELINE: usize = usize::MAX;
+
 #[repr(C)]
 struct D3D12PsoObject {
     header: ComHeader,
@@ -2257,14 +2320,23 @@ pub(crate) fn texture_row_layout(width: u32, height: u32, dxgi_format: u32) -> (
     let w = width.max(1) as usize;
     let h = height.max(1) as usize;
     match dxgi_format {
-        // BC1 / BC4 : 8 octets par bloc 4×4
-        71 | 72 | 80 => (w.div_ceil(4) * 8, h.div_ceil(4)),
-        // BC2 / BC3 / BC5 / BC6H / BC7 : 16 octets par bloc 4×4
-        74 | 77 | 78 | 83 | 95 | 98 | 99 => (w.div_ceil(4) * 16, h.div_ceil(4)),
-        // HDR R16G16B16A16_FLOAT
-        10 => (w * 8, h),
-        // HDR R32G32B32A32_FLOAT
-        2 => (w * 16, h),
+        // 128 bits/px : R32G32B32A32_*
+        1..=4 => (w * 16, h),
+        // 96 bits/px : R32G32B32_*
+        5..=8 => (w * 12, h),
+        // 64 bits/px : R16G16B16A16_*, R32G32_*, D32_FLOAT_S8X24_UINT / R32G8X24_*
+        9..=22 => (w * 8, h),
+        // 32 bits/px : R10G10B10A2_*, R11G11B10_FLOAT, R8G8B8A8_*, R16G16_*, R32_*, D32_FLOAT,
+        // R24G8_*, D24_UNORM_S8_UINT, R9G9B9E5_SHAREDEXP, B8G8R8A8_*, B8G8R8X8_*
+        23..=47 | 67 | 87..=93 => (w * 4, h),
+        // 16 bits/px : R8G8_*, R16_*, D16_UNORM, B5G6R5, B5G5R5A1, B4G4R4A4
+        48..=59 | 85 | 86 | 115 => (w * 2, h),
+        // 8 bits/px : R8_*, A8_UNORM
+        60..=65 => (w, h),
+        // BC1 / BC4 (typeless + unorm/srgb/snorm) : 8 octets par bloc 4×4
+        70..=72 | 79..=81 => (w.div_ceil(4) * 8, h.div_ceil(4)),
+        // BC2 / BC3 / BC5 / BC6H / BC7 (typeless + variantes) : 16 octets par bloc 4×4
+        73..=78 | 82..=84 | 94..=99 => (w.div_ceil(4) * 16, h.div_ceil(4)),
         // RGBA8 / BGRA8 par défaut
         _ => (w * 4, h),
     }
@@ -2669,6 +2741,14 @@ static D3D12_CMD_ALLOC_VTBL: D3D12CmdAllocVtbl = build_alloc_vtbl();
 
 enum RecordedOp {
     Render(RenderCommand),
+    SetRenderTarget {
+        rtv_handle: usize,
+        depth_only: bool,
+    },
+    ClearRtv {
+        rtv_handle: usize,
+        rgba: [f32; 4],
+    },
     CopyBackbufferToResource {
         dst: usize,
     },
@@ -2707,12 +2787,14 @@ enum RecordedOp {
         handle: usize,
         slot: u32,
     },
-    /// `DrawInstanced` avec un PSO natif RDNA 2 (user-SGPR capturés à l'enregistrement).
+    /// `DrawInstanced` / `DrawIndexedInstanced` avec un PSO natif RDNA 2.
     NativeDraw {
         pso: Arc<native::NativePso>,
         pipeline_id: usize,
         user_data: Vec<u32>,
+        vb_views: Vec<Option<D3D12VertexBufferView>>,
         counts: (u32, u32, u32, u32),
+        indexed: Option<(u32, i32)>,
     },
     /// `Dispatch` avec un PSO natif RDNA 2.
     NativeDispatch {
@@ -2763,14 +2845,24 @@ const _: () = {
 
 impl D3D12CmdListObject {
     /// `Draw` d'un PSO natif : capture les user-SGPR courants (arguments racine graphiques).
-    fn native_draw_op(&self, counts: (u32, u32, u32, u32)) -> Option<RecordedOp> {
+    fn native_draw_op(
+        &self,
+        counts: (u32, u32, u32, u32),
+        indexed: Option<(u32, i32)>,
+    ) -> Option<RecordedOp> {
         let n = self.native.lock();
         let (pipeline_id, pso) = n.gfx_pso.clone()?;
+        let mut user_data = n.gfx.user_data();
+        if user_data.len() >= 3 && user_data[2] == 0 {
+            user_data[2] = indexed.map_or(counts.2, |(_, base_v)| base_v as u32);
+        }
         Some(RecordedOp::NativeDraw {
             pso,
             pipeline_id,
-            user_data: n.gfx.user_data(),
+            user_data,
+            vb_views: n.vb_views.clone(),
             counts,
+            indexed,
         })
     }
 
@@ -2897,12 +2989,15 @@ extern "win64" fn cmdlist_draw_instanced(
     }
     // SAFETY: `this` valide.
     let cl = unsafe { &*this };
-    if let Some(op) = cl.native_draw_op((
-        vertex_count,
-        instance_count.max(1),
-        start_vertex,
-        start_instance,
-    )) {
+    if let Some(op) = cl.native_draw_op(
+        (
+            vertex_count,
+            instance_count.max(1),
+            start_vertex,
+            start_instance,
+        ),
+        None,
+    ) {
         cl.ops.lock().push(op);
         return;
     }
@@ -2927,11 +3022,11 @@ extern "win64" fn cmdlist_draw_indexed_instanced(
     }
     // SAFETY: `this` valide.
     let cl = unsafe { &*this };
-    if cl.native.lock().gfx_pso.is_some() {
-        sb_warn!(
-            CHANNEL,
-            "DrawIndexedInstanced ignoré : non supporté avec un pipeline natif RDNA 2 (le VS lit ses sommets par V#)"
-        );
+    if let Some(op) = cl.native_draw_op(
+        (index_count, instance_count.max(1), 0, start_instance),
+        Some((start_index, base_vertex)),
+    ) {
+        cl.ops.lock().push(op);
         return;
     }
     cl.ops
@@ -3295,7 +3390,11 @@ extern "win64" fn cmdlist_set_pipeline_state(
         .note_pso(p.pipeline_id, p.is_compute, &p.native);
     let rc = if p.is_compute {
         RenderCommand::SetComputePipeline {
-            pipeline_id: p.pipeline_id,
+            pipeline_id: if p.native.is_some() {
+                NO_COMPUTE_PIPELINE
+            } else {
+                p.pipeline_id
+            },
         }
     } else {
         RenderCommand::SetPipeline {
@@ -3591,7 +3690,7 @@ extern "win64" fn cmdlist_ia_set_index_buffer(
 
 extern "win64" fn cmdlist_ia_set_vertex_buffers(
     this: *mut D3D12CmdListObject,
-    _start_slot: u32,
+    start_slot: u32,
     num_views: u32,
     views: *const D3D12VertexBufferView,
 ) {
@@ -3604,8 +3703,24 @@ extern "win64" fn cmdlist_ia_set_vertex_buffers(
     {
         return;
     }
-    // SAFETY: `views` vérifié lisible pour au moins un `D3D12VertexBufferView`.
-    let view = unsafe { ptr::read_unaligned(views) };
+    let count = (num_views as usize).min(16);
+    let mut view_list = Vec::with_capacity(count);
+    for idx in 0..count {
+        let p = (views as usize).saturating_add(idx * size_of::<D3D12VertexBufferView>());
+        if sb_loader::trampoline::peek_memory(p, size_of::<D3D12VertexBufferView>()).len()
+            != size_of::<D3D12VertexBufferView>()
+        {
+            break;
+        }
+        // SAFETY: `p` vérifié lisible pour un `D3D12VertexBufferView`.
+        view_list.push(unsafe { ptr::read_unaligned(p as *const D3D12VertexBufferView) });
+    }
+    // SAFETY: `this` valide.
+    let cl = unsafe { &*this };
+    cl.native.lock().set_vertex_buffers(start_slot, &view_list);
+    let Some(view) = view_list.first().copied() else {
+        return;
+    };
     if view.buffer_location == 0
         || view.size_in_bytes == 0
         || sb_loader::trampoline::peek_memory(view.buffer_location as usize, 1).is_empty()
@@ -3619,14 +3734,44 @@ extern "win64" fn cmdlist_ia_set_vertex_buffers(
         )
         .to_vec()
     };
-    // SAFETY: `this` valide.
-    let cl = unsafe { &*this };
     cl.ops
         .lock()
         .push(RecordedOp::Render(RenderCommand::SetVertexBuffer {
             data: bytes,
             stride: view.stride_in_bytes,
         }));
+}
+
+extern "win64" fn cmdlist_om_set_render_targets(
+    this: *mut D3D12CmdListObject,
+    num_rtvs: u32,
+    rtv_descriptors: *const usize,
+    _single_handle: i32,
+    _dsv_descriptor: *const usize,
+) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `this` vérifié non-nul.
+    let cl = unsafe { &*this };
+    if num_rtvs == 0 {
+        cl.ops.lock().push(RecordedOp::SetRenderTarget {
+            rtv_handle: 0,
+            depth_only: true,
+        });
+        return;
+    }
+    if rtv_descriptors.is_null()
+        || sb_loader::trampoline::peek_memory(rtv_descriptors as usize, 8).len() != 8
+    {
+        return;
+    }
+    // SAFETY: `rtv_descriptors` vérifié lisible sur 8 octets.
+    let rtv0 = unsafe { ptr::read_unaligned(rtv_descriptors) };
+    cl.ops.lock().push(RecordedOp::SetRenderTarget {
+        rtv_handle: rtv0,
+        depth_only: false,
+    });
 }
 
 extern "win64" fn cmdlist_clear_dsv(
@@ -3650,7 +3795,7 @@ extern "win64" fn cmdlist_clear_dsv(
 
 extern "win64" fn cmdlist_clear_rtv(
     this: *mut D3D12CmdListObject,
-    _rtv_handle: usize,
+    rtv_handle: usize,
     color_rgba: *const [f32; 4],
     _num_rects: u32,
     _rects: *const D3D12Rect,
@@ -3666,7 +3811,7 @@ extern "win64" fn cmdlist_clear_rtv(
     let rgba = unsafe { ptr::read_unaligned(color_rgba) };
     cl.ops
         .lock()
-        .push(RecordedOp::Render(RenderCommand::Clear { rgba }));
+        .push(RecordedOp::ClearRtv { rtv_handle, rgba });
 }
 
 extern "win64" fn cmdlist_copy_buffer_region(
@@ -3837,6 +3982,7 @@ const fn build_cmdlist_vtbl() -> D3D12CmdListVtbl {
     slots[42] = vslot(cmdlist_set_graphics_root_srv_uav as *const c_void);
     slots[43] = vslot(cmdlist_ia_set_index_buffer as *const c_void);
     slots[44] = vslot(cmdlist_ia_set_vertex_buffers as *const c_void);
+    slots[46] = vslot(cmdlist_om_set_render_targets as *const c_void);
     slots[47] = vslot(cmdlist_clear_dsv as *const c_void);
     slots[48] = vslot(cmdlist_clear_rtv as *const c_void);
     // Extensions console Xbox Series X (ABI publique d3d12_xs).
@@ -3943,18 +4089,19 @@ const fn build_console_cmdlist_vtbl() -> D3D12CmdListVtbl {
     slots[34] = vslot(cmdlist_set_graphics_root_sig as *const c_void);
     slots[35] = vslot(cmdlist_set_compute_root_desc_table as *const c_void);
     slots[36] = vslot(cmdlist_set_graphics_root_desc_table as *const c_void);
-    slots[37] = vslot(cmdlist_noop_void as *const c_void); // SetComputeRoot32BitConstant
-    slots[38] = vslot(cmdlist_noop_void as *const c_void); // SetGraphicsRoot32BitConstant
+    slots[37] = vslot(cmdlist_set_compute_root_32bit_constant as *const c_void);
+    slots[38] = vslot(cmdlist_set_graphics_root_32bit_constant as *const c_void);
     slots[39] = vslot(cmdlist_set_compute_root_32bit_constants as *const c_void);
     slots[40] = vslot(cmdlist_set_graphics_root_32bit_constants as *const c_void);
     slots[41] = vslot(cmdlist_set_compute_root_cbv as *const c_void);
     slots[42] = vslot(cmdlist_set_graphics_root_cbv as *const c_void);
     slots[43] = vslot(cmdlist_set_compute_root_storage as *const c_void); // SetComputeRootSRV
-    slots[44] = vslot(cmdlist_set_graphics_root_cbv as *const c_void); // SetGraphicsRootSRV
+    slots[44] = vslot(cmdlist_set_graphics_root_srv_uav as *const c_void); // SetGraphicsRootSRV
     slots[45] = vslot(cmdlist_set_compute_root_storage as *const c_void); // SetComputeRootUAV
-    slots[46] = vslot(cmdlist_set_graphics_root_cbv as *const c_void); // SetGraphicsRootUAV
+    slots[46] = vslot(cmdlist_set_graphics_root_srv_uav as *const c_void); // SetGraphicsRootUAV
     slots[47] = vslot(cmdlist_ia_set_index_buffer as *const c_void);
     slots[48] = vslot(cmdlist_ia_set_vertex_buffers as *const c_void);
+    slots[50] = vslot(cmdlist_om_set_render_targets as *const c_void);
     slots[51] = vslot(cmdlist_clear_dsv as *const c_void);
     slots[52] = vslot(cmdlist_clear_rtv as *const c_void);
     slots[61] = vslot(cmdlist_noop_void as *const c_void); // ExecuteIndirect (console)
@@ -4058,6 +4205,8 @@ extern "win64" fn queue_execute_command_lists(
         let mut render_cmds = Vec::new();
         let mut renderer = q.shared.renderer.lock();
         let descs = q.shared.descriptors.lock().clone();
+        let rtvs = q.shared.rtv_map.lock().clone();
+        let rt_addrs = q.shared.rt_addr_to_key.lock().clone();
         let mut active_compute_pid: Option<usize> = None;
         let mut bound_uav_addrs: [Option<(usize, usize)>; 4] = [None; 4];
 
@@ -4107,6 +4256,9 @@ extern "win64" fn queue_execute_command_lists(
             }
         };
 
+        let bink_ready = trace_bink_enabled() && BINK_TRACKED.lock().len() >= 10;
+        static BINK_FRAMES_TRACED: AtomicU32 = AtomicU32::new(0);
+        let trace_frame = bink_ready && BINK_FRAMES_TRACED.fetch_add(1, Ordering::Relaxed) < 12;
         for &cl_ptr in list_ptrs {
             if cl_ptr.is_null() {
                 continue;
@@ -4125,12 +4277,99 @@ extern "win64" fn queue_execute_command_lists(
             let cl = unsafe { &*cl_ptr };
             let ops = cl.ops.lock();
             for op in ops.iter() {
+                if trace_frame {
+                    match op {
+                        RecordedOp::SetRenderTarget {
+                            rtv_handle,
+                            depth_only,
+                        } => {
+                            let info = rtvs.get(rtv_handle);
+                            sb_info!(
+                                CHANNEL,
+                                "[BINK][F2150] SetRT handle={rtv_handle:#x} depth={depth_only} -> {info:?}"
+                            );
+                        }
+                        RecordedOp::ClearRtv { rtv_handle, rgba } => {
+                            let info = rtvs.get(rtv_handle);
+                            sb_info!(
+                                CHANNEL,
+                                "[BINK][F2150] ClearRtv handle={rtv_handle:#x} rgba={rgba:?} -> {info:?}"
+                            );
+                        }
+                        RecordedOp::NativeDraw {
+                            pipeline_id,
+                            counts,
+                            indexed,
+                            ..
+                        } => {
+                            sb_info!(
+                                CHANNEL,
+                                "[BINK][F2150] NativeDraw pid={pipeline_id} counts={counts:?} indexed={indexed:?}"
+                            );
+                        }
+                        RecordedOp::NativeDispatch {
+                            pipeline_id,
+                            groups,
+                            ..
+                        } => {
+                            sb_info!(
+                                CHANNEL,
+                                "[BINK][F2150] NativeDispatch pid={pipeline_id} groups={groups:?}"
+                            );
+                        }
+                        RecordedOp::Render(RenderCommand::Draw { vertex_count, .. }) => {
+                            sb_info!(CHANNEL, "[BINK][F2150] FallbackDraw v={vertex_count}");
+                        }
+                        RecordedOp::Render(RenderCommand::DrawIndexed { index_count, .. }) => {
+                            sb_info!(CHANNEL, "[BINK][F2150] FallbackDrawIndexed i={index_count}");
+                        }
+                        RecordedOp::ComputeDispatch { x, y, z } => {
+                            sb_info!(CHANNEL, "[BINK][F2150] FallbackDispatch ({x},{y},{z})");
+                        }
+                        _ => {}
+                    }
+                }
                 match op {
                     RecordedOp::Render(rc) => {
                         if let RenderCommand::SetComputePipeline { pipeline_id } = *rc {
-                            active_compute_pid = Some(pipeline_id);
+                            active_compute_pid =
+                                (pipeline_id != NO_COMPUTE_PIPELINE).then_some(pipeline_id);
                         }
                         render_cmds.push(rc.clone());
+                    }
+                    RecordedOp::SetRenderTarget {
+                        rtv_handle,
+                        depth_only,
+                    } => {
+                        if *depth_only {
+                            render_cmds.push(RenderCommand::SetRenderTarget {
+                                key: u64::MAX,
+                                width: 512,
+                                height: 512,
+                            });
+                        } else if let Some(&(res_key, w, h)) = rtvs.get(rtv_handle) {
+                            render_cmds.push(RenderCommand::SetRenderTarget {
+                                key: res_key as u64,
+                                width: w,
+                                height: h,
+                            });
+                        }
+                    }
+                    RecordedOp::ClearRtv { rtv_handle, rgba } => {
+                        if let Some(&(res_key, w, h)) = rtvs.get(rtv_handle) {
+                            if res_key == 0 {
+                                render_cmds.push(RenderCommand::Clear { rgba: *rgba });
+                            } else {
+                                render_cmds.push(RenderCommand::ClearTarget {
+                                    key: res_key as u64,
+                                    width: w,
+                                    height: h,
+                                    rgba: *rgba,
+                                });
+                            }
+                        } else {
+                            render_cmds.push(RenderCommand::Clear { rgba: *rgba });
+                        }
                     }
                     RecordedOp::UploadTexture {
                         dst,
@@ -4329,7 +4568,9 @@ extern "win64" fn queue_execute_command_lists(
                         pso,
                         pipeline_id,
                         user_data,
+                        vb_views,
                         counts,
+                        indexed,
                     } => {
                         let (vs, ps) = {
                             let mut ctx = native::ResolveCtx {
@@ -4337,12 +4578,18 @@ extern "win64" fn queue_execute_command_lists(
                                 pending: &mut render_cmds,
                                 descs: &descs,
                                 images: &q.shared.native_images,
+                                rt_addrs: &rt_addrs,
                             };
-                            let vs = native::resolve_stage(&mut ctx, &pso.stages[0], user_data);
+                            let vs = native::resolve_stage_with_vbs(
+                                &mut ctx,
+                                &pso.stages[0],
+                                user_data,
+                                Some(vb_views),
+                            );
                             let ps = native::resolve_stage(&mut ctx, &pso.stages[1], user_data);
                             (vs, ps)
                         };
-                        render_cmds.push(native::draw_cmd(*pipeline_id, *counts, vs, ps));
+                        render_cmds.push(native::draw_cmd(*pipeline_id, *counts, *indexed, vs, ps));
                     }
                     RecordedOp::NativeDispatch {
                         pso,
@@ -4357,6 +4604,7 @@ extern "win64" fn queue_execute_command_lists(
                                 pending: &mut render_cmds,
                                 descs: &descs,
                                 images: &q.shared.native_images,
+                                rt_addrs: &rt_addrs,
                             };
                             native::resolve_stage(&mut ctx, &pso.stages[0], user_data)
                         };
@@ -4545,28 +4793,107 @@ extern "win64" fn queue_present_x(
         }
         // SAFETY: `this` vérifié non-nul.
         let q = unsafe { &*this };
-        let token = if plane_count > 0 && !planes.is_null() {
-            // SAFETY: `planes` pointe vers au moins un `D3D12XboxPresentPlaneParameters`.
-            unsafe { (*planes).token }
+        let mut presented_res: u64 = 0;
+        let plane_sz = std::mem::size_of::<D3D12XboxPresentPlaneParameters>();
+        let token = if plane_count > 0
+            && !planes.is_null()
+            && sb_loader::trampoline::peek_memory(planes as usize, plane_sz).len() == plane_sz
+        {
+            // SAFETY: `planes` vérifié lisible sur toute la structure.
+            let p0 = unsafe { ptr::read_unaligned(planes) };
+            if p0.resource_count > 0
+                && !p0.pp_resources.is_null()
+                && sb_loader::trampoline::peek_memory(p0.pp_resources as usize, 8).len() == 8
+            {
+                // SAFETY: `pp_resources` vérifié lisible sur 8 octets.
+                let r0 = unsafe { ptr::read_unaligned(p0.pp_resources) } as usize;
+                if is_d3d12_resource(r0) {
+                    presented_res = r0 as u64;
+                }
+            }
+            p0.token
         } else {
             0
         };
 
-        let mut renderer = q.shared.renderer.lock();
-        if let Ok(path_str) = std::env::var("SB_DUMP_FRAME")
-            && !path_str.is_empty()
-        {
-            let path = PathBuf::from(&path_str);
-            if let Err(err) = renderer.save_ppm(&path) {
-                sb_warn!(CHANNEL, "PresentX SB_DUMP_FRAME échoué: {err}");
-            }
-        }
-        if let Err(err) = renderer.present_to_surface() {
-            sb_warn!(CHANNEL, "PresentX present_to_surface: {err}");
-        }
         let now_us = q.shared.elapsed_us();
         let (frame_no, _sync) = q.shared.pacer.lock().commit_present(now_us, token, 0.0);
         q.shared.present_count.store(frame_no, Ordering::Release);
+
+        {
+            let mut renderer = q.shared.renderer.lock();
+            ensure_sdl_window_attached(
+                &q.shared,
+                &mut renderer,
+                1280,
+                720,
+                "ScarletBridge — Xbox Series X",
+            );
+            static PRESENT_LOG: AtomicU32 = AtomicU32::new(0);
+            if PRESENT_LOG.fetch_add(1, Ordering::Relaxed) < 5 {
+                sb_info!(
+                    CHANNEL,
+                    "PresentX: res={presented_res:#x} (cible_offscreen={}, total_cibles={}, rtvs={})",
+                    renderer.has_offscreen_target(presented_res),
+                    renderer.offscreen_target_count(),
+                    q.shared.rtv_map.lock().len(),
+                );
+            }
+            if trace_bink_enabled() && BINK_TRACKED.lock().len() >= 10 {
+                static BINK_PRESENTS: AtomicU32 = AtomicU32::new(0);
+                let bp = BINK_PRESENTS.fetch_add(1, Ordering::Relaxed);
+                if bp < 8 || (bp < 300 && bp.is_multiple_of(30)) {
+                    let tracked = BINK_TRACKED.lock().clone();
+                    sb_info!(
+                        CHANNEL,
+                        "[BINK][P+{bp} F{frame_no}] presented_res={presented_res:#x}, tracked={}",
+                        tracked.len()
+                    );
+                    for (va, len, w, h, fmt, rp) in tracked.iter().take(4).chain(tracked.last()) {
+                        let probe_len = (*len).min(256 << 10);
+                        let bytes = sb_loader::trampoline::read_mapped_memory(*va, probe_len);
+                        let nz = bytes.iter().filter(|&&b| b != 0).count();
+                        let sample: Vec<u8> = bytes.iter().take(12).copied().collect();
+                        sb_info!(
+                            CHANNEL,
+                            "[BINK][P+{bp}] res={rp:#x} va={va:#x} {w}x{h} fmt={fmt} probe={} nz={nz} head={sample:02x?}",
+                            bytes.len()
+                        );
+                    }
+                }
+            }
+            if let Ok(path_str) = std::env::var("SB_DUMP_FRAME")
+                && !path_str.is_empty()
+            {
+                static PRESENTS: AtomicU32 = AtomicU32::new(0);
+                let present = PRESENTS.fetch_add(1, Ordering::Relaxed);
+                let every = std::env::var("SB_DUMP_FRAME_EVERY")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let numbered = every != 0 && present.is_multiple_of(every);
+                if numbered || frame_no == 1 || frame_no.is_multiple_of(120) {
+                    let path = PathBuf::from(&path_str);
+                    let path = if numbered {
+                        path.with_file_name(format!(
+                            "{}_{present:05}.ppm",
+                            path.file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "frame".into())
+                        ))
+                    } else {
+                        path
+                    };
+                    if let Err(err) = renderer.save_target_ppm(presented_res, &path) {
+                        sb_warn!(CHANNEL, "PresentX SB_DUMP_FRAME échoué: {err}");
+                    }
+                }
+            }
+            if let Err(err) = renderer.present_target_to_surface(presented_res) {
+                sb_warn!(CHANNEL, "PresentX present_target_to_surface: {err}");
+            }
+        }
+        pump_sdl_window_events(&q.shared);
         sb_debug!(
             CHANNEL,
             "ID3D12CommandQueue::PresentX(frame #{frame_no}, planes={plane_count}, token={token:#x}) -> S_OK"
@@ -5424,6 +5751,16 @@ fn copy_descriptor_run(dev: &D3D12DeviceObject, dst: usize, src: usize, count: u
         }
     }
     drop(table);
+    let mut rtvs = dev.shared.rtv_map.lock();
+    for i in 0..count {
+        let (d, s) = (dst + i * 32, src + i * 32);
+        if let Some(entry) = rtvs.get(&s).copied() {
+            rtvs.insert(d, entry);
+        } else {
+            rtvs.remove(&d);
+        }
+    }
+    drop(rtvs);
     // Les handles sont de vraies adresses sur la console : le titre peut lire/écrire les octets.
     if crate::gdk_xs::is_xmem_address(src) || !sb_loader::trampoline::peek_memory(src, 1).is_empty()
     {
@@ -5491,17 +5828,42 @@ fn resource_allocation_size(d: &D3D12ResourceDesc) -> u64 {
     let raw = if d.dimension == 1 {
         d.width
     } else {
-        let (row, rows) =
-            texture_row_layout(d.width.min(u64::from(u32::MAX)) as u32, d.height, d.format);
-        let pitch = (row as u64).next_multiple_of(256);
-        let depth = u64::from(d.depth_or_array_size.max(1));
-        let base = pitch * rows as u64 * depth;
-        // Chaîne de mips : ~4/3 de la base.
-        if d.mip_levels > 1 {
-            base + base / 3
+        let w0 = d.width.min(u64::from(u32::MAX)).max(1) as u32;
+        let h0 = if d.dimension == 2 { 1 } else { d.height.max(1) };
+        let is_3d = d.dimension == 4;
+        let depth0 = if is_3d {
+            u32::from(d.depth_or_array_size.max(1))
         } else {
-            base
+            1
+        };
+        let array_slices = if is_3d {
+            1u64
+        } else {
+            u64::from(d.depth_or_array_size.max(1))
+        };
+        let full_mips = 32 - w0.max(h0).max(depth0).leading_zeros();
+        let mips = if d.mip_levels == 0 {
+            full_mips
+        } else {
+            u32::from(d.mip_levels).min(full_mips)
+        };
+        let mut slice_bytes = 0u64;
+        for m in 0..mips {
+            let wm = (w0 >> m).max(1);
+            let hm = (h0 >> m).max(1);
+            let dm = if is_3d {
+                u64::from((depth0 >> m).max(1))
+            } else {
+                1
+            };
+            let (row, rows) = texture_row_layout(wm, hm, d.format);
+            let pitch = (row as u64).next_multiple_of(256);
+            slice_bytes = slice_bytes.saturating_add(pitch * rows as u64 * dm);
         }
+        let samples = u64::from(d.sample_desc.count.max(1));
+        slice_bytes
+            .saturating_mul(array_slices)
+            .saturating_mul(samples)
     };
     raw.max(1).next_multiple_of(ALIGN)
 }
@@ -5696,6 +6058,16 @@ fn is_d3d12_resource(p: usize) -> bool {
     d3d_known_object_name(p) == Some("ID3D12Resource")
 }
 
+/// Ressources vidéo Bink2 suivies (diagnostic `SB_TRACE_BINK=1`).
+type BinkTrackedEntry = (usize, usize, u64, u32, u32, usize);
+static BINK_TRACKED: std::sync::LazyLock<Mutex<Vec<BinkTrackedEntry>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn trace_bink_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SB_TRACE_BINK").ok().as_deref() == Some("1"))
+}
+
 extern "win64" fn device_create_srv(
     this: *mut D3D12DeviceObject,
     resource: *mut D3D12ResourceObject,
@@ -5721,6 +6093,15 @@ extern "win64" fn device_create_srv(
             resource_ptr: resource as usize,
         },
     );
+    if trace_bink_enabled() {
+        let rp = resource as usize;
+        if BINK_TRACKED.lock().iter().any(|t| t.5 == rp) {
+            sb_info!(
+                CHANNEL,
+                "[BINK] CreateSRV res={rp:#x} dest={dest_descriptor:#x}"
+            );
+        }
+    }
     write_resource_view(
         resource,
         desc,
@@ -5768,7 +6149,7 @@ extern "win64" fn device_create_uav(
 }
 
 extern "win64" fn device_create_rtv(
-    _this: *mut D3D12DeviceObject,
+    this: *mut D3D12DeviceObject,
     resource: *mut D3D12ResourceObject,
     desc: *const c_void,
     dest_descriptor: usize,
@@ -5776,9 +6157,42 @@ extern "win64" fn device_create_rtv(
     if resource.is_null() || resource as usize == 0xFFFF_FFFF {
         let zero = [0u8; crate::d3d12_views::SLOT_BYTES];
         write_descriptor_slot(dest_descriptor, &zero);
+        if !this.is_null() {
+            // SAFETY: `this` vérifié non-nul.
+            let dev = unsafe { &*this };
+            dev.shared.rtv_map.lock().remove(&dest_descriptor);
+        }
         return;
     }
     if is_d3d12_resource(resource as usize) {
+        if !this.is_null() {
+            // SAFETY: `this` et `resource` vérifiés valides.
+            let (dev, res) = unsafe { (&*this, &*resource) };
+            let key = if res.is_backbuffer {
+                0
+            } else {
+                resource as usize
+            };
+            let w = (res.desc.width as u32).max(1);
+            let h = res.desc.height.max(1);
+            dev.shared
+                .rtv_map
+                .lock()
+                .insert(dest_descriptor, (key, w, h));
+            if key != 0 && res.fixed_addr >= 0x1_0000 {
+                dev.shared
+                    .rt_addr_to_key
+                    .lock()
+                    .insert(res.fixed_addr & !0xFF, key as u64);
+            }
+            if trace_bink_enabled() && BINK_TRACKED.lock().iter().any(|t| t.5 == resource as usize)
+            {
+                sb_info!(
+                    CHANNEL,
+                    "[BINK] CreateRTV res={resource:p} dest={dest_descriptor:#x} w={w} h={h}"
+                );
+            }
+        }
         write_resource_view(
             resource,
             desc,
@@ -6822,26 +7236,54 @@ extern "win64" fn device_set_debug_flags(_this: *mut D3D12DeviceObject, flags: u
     S_OK
 }
 
-/// Slot 55 console : création d'un PSO dérivé.
+/// Slot 55 console : création d'un PSO dérivé (variantes 5 ou 6 arguments selon la révision GDK :
+/// détecte dynamiquement la paire `(REFIID, ppvPipelineState)` parmi `a2..=a7`).
+#[allow(clippy::too_many_arguments)]
 extern "win64" fn device_create_derived_pso(
     _this: *mut D3D12DeviceObject,
-    base_pso: *mut D3D12PsoObject,
-    _desc: *const c_void,
-    _riid: *const Guid,
-    out_pso: *mut *mut c_void,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
 ) -> HResult {
     ffi_guard!(CHANNEL, "CreateDerivedPipelineState", E_UNEXPECTED, {
-        if out_pso.is_null() {
+        let args = [a2, a3, a4, a5, a6, a7];
+        let mut out_addr = a5;
+        let mut riid_slot = None;
+        for i in 0..args.len() - 1 {
+            if let Some(g) = try_read_guid(args[i])
+                && (g == IID_ID3D12PIPELINESTATE
+                    || g == IID_ID3D12OBJECT
+                    || g == crate::com::IID_IUNKNOWN)
+            {
+                riid_slot = Some(i + 2);
+                out_addr = args[i + 1];
+                break;
+            }
+        }
+        if out_addr < 0x1_0000
+            || sb_loader::trampoline::peek_memory(out_addr, size_of::<usize>()).len()
+                != size_of::<usize>()
+        {
             return E_POINTER;
         }
-        let (pipeline_id, is_compute) =
-            if d3d_known_object_name(base_pso as usize) == Some("ID3D12PipelineState") {
-                // SAFETY: `base_pso` authentifié comme `D3D12PsoObject`.
-                let base = unsafe { &*base_pso };
-                (base.pipeline_id, base.is_compute)
-            } else {
-                (0, false)
-            };
+        let mut base_pso_addr = 0usize;
+        let mut pipeline_id = NO_COMPUTE_PIPELINE;
+        let mut is_compute = false;
+        let mut native = None;
+        for &cand in &args[..3] {
+            if d3d_known_object_name(cand) == Some("ID3D12PipelineState") {
+                // SAFETY: `cand` authentifié comme `D3D12PsoObject`.
+                let base = unsafe { &*(cand as *const D3D12PsoObject) };
+                base_pso_addr = cand;
+                pipeline_id = base.pipeline_id;
+                is_compute = base.is_compute;
+                native = base.native.clone();
+                break;
+            }
+        }
         let pso = Box::new(D3D12PsoObject {
             header: ComHeader::new(traced_vtbl(
                 (&raw const D3D12_PSO_VTBL).cast(),
@@ -6850,14 +7292,23 @@ extern "win64" fn device_create_derived_pso(
             console_inline_pad: [0u8; 32],
             pipeline_id,
             is_compute,
-            native: None,
+            native,
         });
-        // SAFETY: `out_pso` vérifié non-nul.
-        unsafe { *out_pso = Box::into_raw(pso).cast() };
-        sb_debug!(
-            CHANNEL,
-            "ID3D12Device::CreateDerivedPipelineState(base={base_pso:p}) -> S_OK"
-        );
+        let raw = Box::into_raw(pso).cast::<c_void>();
+        // SAFETY: `out_addr` vérifié mappé (`peek_memory`) et suit `REFIID` (ou `a5` par défaut).
+        unsafe { *(out_addr as *mut *mut c_void) = raw };
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 2 {
+            sb_info!(
+                CHANNEL,
+                "ID3D12Device::CreateDerivedPipelineState(a2={a2:#x}, a3={a3:#x}, a4={a4:#x}, a5={a5:#x}, a6={a6:#x}, base={base_pso_addr:#x}, riid_slot={riid_slot:?}) -> {raw:p}"
+            );
+        } else {
+            sb_debug!(
+                CHANNEL,
+                "ID3D12Device::CreateDerivedPipelineState(base={base_pso_addr:#x}) -> {raw:p}"
+            );
+        }
         S_OK
     })
 }
@@ -6916,7 +7367,7 @@ fn create_console_pso_multi_arg(
     let is_native = compiled.is_some();
     let (pipeline_id, native) = match compiled {
         Some((id, nat)) => (id, Some(nat)),
-        None => (0, None),
+        None => (NO_COMPUTE_PIPELINE, None),
     };
     let pso = Box::new(D3D12PsoObject {
         header: ComHeader::new(traced_vtbl(
@@ -6959,7 +7410,7 @@ fn peek_u64_words(addr: usize, count: usize) -> Vec<u64> {
 /// Slots 56 / 57 / 66 console : `DeserializeGraphicsPipelineStateX(..., riid, ppvPipelineState)`.
 #[allow(clippy::too_many_arguments)]
 extern "win64" fn device_deserialize_graphics_pso_x(
-    _this: *mut D3D12DeviceObject,
+    this: *mut D3D12DeviceObject,
     a2: usize,
     a3: usize,
     a4: usize,
@@ -6974,17 +7425,24 @@ extern "win64" fn device_deserialize_graphics_pso_x(
         {
             static LOGGED_HDR: AtomicU32 = AtomicU32::new(0);
             if a2 >= 0x1_0000 && LOGGED_HDR.fetch_add(1, Ordering::Relaxed) < 2 {
-                let words = peek_u64_words(a2, 12);
+                let words = peek_u64_words(a2, 16);
                 sb_info!(
                     CHANNEL,
                     "DeserializeGraphicsPipelineStateX desc(a2={a2:#x}) = {words:x?}"
                 );
             }
+            let compiled = if !this.is_null() {
+                // SAFETY: `this` vérifié non-nul (`D3D12DeviceObject`).
+                let dev = unsafe { &*this };
+                native::try_compile_fspx_graphics(dev, a2).ok()
+            } else {
+                None
+            };
             static LOGGED: AtomicU32 = AtomicU32::new(0);
             create_console_pso_multi_arg(
                 "DeserializeGraphicsPipelineStateX",
                 false,
-                None,
+                compiled,
                 &LOGGED,
                 a2,
                 a3,
@@ -7236,8 +7694,8 @@ fn extract_stream_vs_ps(desc_addr: usize) -> Option<(Vec<u8>, Vec<u8>)> {
         }
     }
     let ((vp, vl), (pp, pl)) = (vs?, ps?);
-    let vb = sb_loader::trampoline::peek_memory(vp, vl);
-    let pb = sb_loader::trampoline::peek_memory(pp, pl);
+    let vb = sb_loader::trampoline::read_mapped_memory(vp, vl);
+    let pb = sb_loader::trampoline::read_mapped_memory(pp, pl);
     if vb.len() == vl && pb.len() == pl {
         Some((vb, pb))
     } else {
@@ -7374,6 +7832,24 @@ extern "win64" fn device_create_placed_resource_x(
         };
         // SAFETY: `out_resource` vérifié non-nul.
         unsafe { *out_resource = res.cast() };
+        if trace_bink_enabled()
+            && ((d.format == 61
+                && ((d.width == 3840 && d.height == 2160)
+                    || (d.width == 1920 && d.height == 1080)))
+                || (d.format == 29 && d.width == 3840 && d.height == 2160))
+        {
+            let probe0 = sb_loader::trampoline::read_mapped_memory(addr, 4096).len();
+            BINK_TRACKED
+                .lock()
+                .push((addr, byte_len, d.width, d.height, d.format, res as usize));
+            sb_info!(
+                CHANNEL,
+                "[BINK] PlacedResourceX va={addr:#x} len={byte_len} probe0={probe0} {}x{} fmt={} res={res:p}",
+                d.width,
+                d.height,
+                d.format
+            );
+        }
         sb_debug!(
             CHANNEL,
             "ID3D12Device::CreatePlacedResourceX(va={gpu_va:#x}, dim={}, w={}, h={}, fmt={}) -> {res:p}",
@@ -8248,6 +8724,46 @@ mod xbox_ext_tests {
         );
         assert_eq!(r, &mut out as *mut _);
         assert_eq!(out, [65536 + 131072, 65536]);
+    }
+
+    #[test]
+    fn resource_allocation_size_respects_dxgi_bpp_and_mips() {
+        // R8_UNORM (61) 2560x1440 = 1 o/px (3,52 Mio) et non 4 o/px (14,06 Mio).
+        let r8 = D3D12ResourceDesc {
+            dimension: 3,
+            width: 2560,
+            height: 1440,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 61,
+            ..Default::default()
+        };
+        assert_eq!(
+            resource_allocation_size(&r8),
+            (2560 * 1440u64).next_multiple_of(65536)
+        );
+        // R16_TYPELESS (53) 2048x2048 = 2 o/px (8 Mio) et non 4 o/px (16 Mio).
+        let r16 = D3D12ResourceDesc {
+            dimension: 3,
+            width: 2048,
+            height: 2048,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 53,
+            ..Default::default()
+        };
+        assert_eq!(resource_allocation_size(&r16), 8 * 1024 * 1024);
+        // BC1_TYPELESS (70) 1024x1024 = 0,5 o/px (512 Kio).
+        let bc1 = D3D12ResourceDesc {
+            dimension: 3,
+            width: 1024,
+            height: 1024,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 70,
+            ..Default::default()
+        };
+        assert_eq!(resource_allocation_size(&bc1), 512 * 1024);
     }
 
     #[test]
@@ -10062,27 +10578,30 @@ extern "win64" fn sc3_present(
         }
         // SAFETY: `this` valide.
         let sc = unsafe { &*this };
-        let mut renderer = sc.shared.renderer.lock();
-
-        if let Ok(path_str) = std::env::var("SB_DUMP_FRAME")
-            && !path_str.is_empty()
         {
-            let path = PathBuf::from(&path_str);
-            match renderer.save_ppm(&path) {
-                Ok(()) => sb_info!(
-                    "dxgi",
-                    "frame GPU sauvegardée dans '{}' ({}x{})",
-                    path.display(),
-                    renderer.width,
-                    renderer.height
-                ),
-                Err(err) => sb_warn!("dxgi", "SB_DUMP_FRAME échoué: {err}"),
+            let mut renderer = sc.shared.renderer.lock();
+
+            if let Ok(path_str) = std::env::var("SB_DUMP_FRAME")
+                && !path_str.is_empty()
+            {
+                let path = PathBuf::from(&path_str);
+                match renderer.save_ppm(&path) {
+                    Ok(()) => sb_info!(
+                        "dxgi",
+                        "frame GPU sauvegardée dans '{}' ({}x{})",
+                        path.display(),
+                        renderer.width,
+                        renderer.height
+                    ),
+                    Err(err) => sb_warn!("dxgi", "SB_DUMP_FRAME échoué: {err}"),
+                }
+            }
+
+            if let Err(err) = renderer.present_to_surface() {
+                sb_warn!("dxgi", "present_to_surface: {err}");
             }
         }
-
-        if let Err(err) = renderer.present_to_surface() {
-            sb_warn!("dxgi", "present_to_surface: {err}");
-        }
+        pump_sdl_window_events(&sc.shared);
 
         let count = sc.buffer_count.max(1);
         let prev = sc.current_index.fetch_add(1, Ordering::AcqRel);
@@ -10206,21 +10725,13 @@ fn create_swapchain_impl(
         if let Err(err) = renderer.resize(width, height) {
             sb_warn!("dxgi", "resize VulkanRenderer({width}x{height}): {err}");
         }
-        if !is_headless()
-            && renderer.gpu.caps.has_swapchain
-            && let Some(win) = Sdl3Window::new("ScarletBridge D3D12_XS", width, height)
-            && let Some(surface) = win.create_vulkan_surface(renderer.gpu.instance.handle())
-        {
-            if let Err(err) = renderer.attach_surface(surface) {
-                sb_warn!("dxgi", "attach_surface Wayland: {err}");
-            } else {
-                sb_info!(
-                    "dxgi",
-                    "fenêtre Wayland SDL3 attachée au swapchain D3D12_XS ({width}x{height})"
-                );
-                *shared.sdl_window.lock() = Some(win);
-            }
-        }
+        ensure_sdl_window_attached(
+            &shared,
+            &mut renderer,
+            width,
+            height,
+            "ScarletBridge D3D12_XS",
+        );
     }
 
     let bb_desc = D3D12ResourceDesc {

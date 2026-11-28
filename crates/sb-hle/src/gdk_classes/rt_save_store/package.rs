@@ -22,7 +22,7 @@ use core::ffi::c_void;
 use std::sync::{LazyLock, OnceLock};
 
 use sb_common::abi::{E_FAIL, E_INVALIDARG, HResult, S_OK};
-use sb_common::ffi_guard;
+use sb_common::{ffi_guard, sb_debug};
 
 use super::{
     AsyncPayload, CHANNEL, HandleTable, async_check, async_complete, async_take, guid, read_cstr,
@@ -135,6 +135,10 @@ extern "win64" fn get_current_process_package_identifier(
         "XPackageGetCurrentProcessPackageIdentifier",
         E_FAIL,
         {
+            sb_debug!(
+                CHANNEL,
+                "XPackageGetCurrentProcessPackageIdentifier(size={size})"
+            );
             if buf.is_null() || size < PACKAGE_ID.len() + 1 {
                 return E_INVALIDARG;
             }
@@ -146,7 +150,10 @@ extern "win64" fn get_current_process_package_identifier(
 
 // 4
 extern "win64" fn is_packaged_process(_this: *mut c_void) -> u8 {
-    ffi_guard!(CHANNEL, "XPackageIsPackagedProcess", 0u8, { 1u8 })
+    ffi_guard!(CHANNEL, "XPackageIsPackagedProcess", 0u8, {
+        sb_debug!(CHANNEL, "XPackageIsPackagedProcess() -> 1");
+        1u8
+    })
 }
 
 // 5 : XPackageCreateInstallationMonitor(pkg, selectorCount, selectors, minUpdateMs, queue, &monitor)
@@ -155,11 +162,16 @@ extern "win64" fn create_installation_monitor(
     pkg: *const u8,
     selector_count: u32,
     selectors: *const c_void,
-    _min_update_ms: u32,
+    min_update_ms: u32,
     _queue: usize,
     out_monitor: *mut usize,
 ) -> HResult {
     ffi_guard!(CHANNEL, "XPackageCreateInstallationMonitor", E_FAIL, {
+        sb_debug!(
+            CHANNEL,
+            "XPackageCreateInstallationMonitor(pkg={:?}, selector_count={selector_count}, min_update_ms={min_update_ms})",
+            read_cstr(pkg)
+        );
         if out_monitor.is_null() {
             return E_INVALIDARG;
         }
@@ -181,6 +193,10 @@ extern "win64" fn get_installation_progress(
     out_progress: *mut XPackageInstallationProgress,
 ) {
     ffi_guard!(CHANNEL, "XPackageGetInstallationProgress", (), {
+        sb_debug!(
+            CHANNEL,
+            "XPackageGetInstallationProgress(monitor={monitor:#x})"
+        );
         if out_progress.is_null() || !MONITORS.contains(monitor) {
             return;
         }
@@ -201,13 +217,23 @@ extern "win64" fn get_installation_progress(
 // 7 : XPackageCloseInstallationMonitorHandle(monitor)
 extern "win64" fn close_installation_monitor(_this: *mut c_void, monitor: usize) {
     ffi_guard!(CHANNEL, "XPackageCloseInstallationMonitorHandle", (), {
+        sb_debug!(
+            CHANNEL,
+            "XPackageCloseInstallationMonitorHandle(monitor={monitor:#x})"
+        );
         MONITORS.remove(monitor);
     })
 }
 
 // 8 : XPackageUpdateInstallationMonitor(monitor) -> bool (aucune progression restante)
-extern "win64" fn update_installation_monitor(_this: *mut c_void, _monitor: usize) -> u8 {
-    ffi_guard!(CHANNEL, "XPackageUpdateInstallationMonitor", 0u8, { 0u8 })
+extern "win64" fn update_installation_monitor(_this: *mut c_void, monitor: usize) -> u8 {
+    ffi_guard!(CHANNEL, "XPackageUpdateInstallationMonitor", 0u8, {
+        sb_debug!(
+            CHANNEL,
+            "XPackageUpdateInstallationMonitor(monitor={monitor:#x}) -> 0"
+        );
+        0u8
+    })
 }
 
 // 9 : XPackageRegisterInstallationProgressChanged(monitor, ctx, cb, &token)
@@ -223,6 +249,10 @@ extern "win64" fn register_installation_progress_changed(
         "XPackageRegisterInstallationProgressChanged",
         E_FAIL,
         {
+            sb_debug!(
+                CHANNEL,
+                "XPackageRegisterInstallationProgressChanged(monitor={monitor:#x})"
+            );
             if !MONITORS.contains(monitor) || cb.is_none() || out_token.is_null() {
                 return E_INVALIDARG;
             }
@@ -269,6 +299,7 @@ extern "win64" fn bool_false<const N: usize>(
 extern "win64" fn get_user_locale(_this: *mut c_void, size: usize, buf: *mut u8) -> HResult {
     ffi_guard!(CHANNEL, "XPackageGetUserLocale", E_FAIL, {
         let locale = user_locale();
+        sb_debug!(CHANNEL, "XPackageGetUserLocale(size={size}) -> {locale}");
         if buf.is_null() || size < locale.len() + 1 {
             return E_INVALIDARG;
         }
@@ -294,6 +325,11 @@ extern "win64" fn find_chunk_availability(
     out: *mut u32,
 ) -> HResult {
     ffi_guard!(CHANNEL, "XPackageFindChunkAvailability", E_FAIL, {
+        sb_debug!(
+            CHANNEL,
+            "XPackageFindChunkAvailability(pkg={:?}, count={count})",
+            read_cstr(pkg)
+        );
         if out.is_null() {
             return E_INVALIDARG;
         }
@@ -314,6 +350,11 @@ extern "win64" fn enumerate_chunk_availability(
     cb: Option<ChunkCb>,
 ) -> HResult {
     ffi_guard!(CHANNEL, "XPackageEnumerateChunkAvailability", E_FAIL, {
+        sb_debug!(
+            CHANNEL,
+            "XPackageEnumerateChunkAvailability(pkg={:?}, selector_type={selector_type})",
+            read_cstr(pkg)
+        );
         if cb.is_none() || selector_type > 3 {
             return E_INVALIDARG;
         }
@@ -353,6 +394,7 @@ extern "win64" fn unregister_package_installed(_this: *mut c_void, token: u64, _
 // 23 : XPackageMount(packageIdentifier, &mount)
 extern "win64" fn mount(_this: *mut c_void, pkg: *const u8, out: *mut usize) -> HResult {
     ffi_guard!(CHANNEL, "XPackageMount", E_FAIL, {
+        sb_debug!(CHANNEL, "XPackageMount(pkg={:?})", read_cstr(pkg));
         if out.is_null() {
             return E_INVALIDARG;
         }
@@ -414,6 +456,10 @@ extern "win64" fn enumerate_packages(
     cb: Option<EnumCb>,
 ) -> HResult {
     ffi_guard!(CHANNEL, "XPackageEnumeratePackages", E_FAIL, {
+        sb_debug!(
+            CHANNEL,
+            "XPackageEnumeratePackages(kind={kind}, scope={scope}) -> 0 items"
+        );
         if cb.is_none() || kind > 2 || scope > 2 {
             return E_INVALIDARG;
         }
@@ -430,6 +476,7 @@ extern "win64" fn register_package_installed(
     token: *mut u64,
 ) -> HResult {
     ffi_guard!(CHANNEL, "XPackageRegisterPackageInstalled", E_FAIL, {
+        sb_debug!(CHANNEL, "XPackageRegisterPackageInstalled()");
         if cb.is_none() || token.is_null() {
             return E_INVALIDARG;
         }
@@ -446,6 +493,11 @@ extern "win64" fn enumerate_features(
     cb: Option<EnumCb>,
 ) -> HResult {
     ffi_guard!(CHANNEL, "XPackageEnumerateFeatures", E_FAIL, {
+        sb_debug!(
+            CHANNEL,
+            "XPackageEnumerateFeatures(pkg={:?}) -> 0 items",
+            read_cstr(pkg)
+        );
         if cb.is_none() {
             return E_INVALIDARG;
         }

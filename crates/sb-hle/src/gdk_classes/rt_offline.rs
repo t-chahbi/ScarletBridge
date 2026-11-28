@@ -841,7 +841,11 @@ extern "win64" fn device_find_controller_async(
         if block.is_null() || !is_live_user(user) {
             return E_INVALIDARG;
         }
-        // Sans UI : comme sur PC, l'identifiant d'appareil rendu est entièrement nul.
+        // Associé au device GameInput agrégé (même APP_LOCAL_DEVICE_ID).
+        sb_info!(
+            CHANNEL,
+            "XUserFindControllerForUserWithUiAsync -> manette agrégée"
+        );
         complete_async(block, S_OK, 0);
         S_OK
     })
@@ -858,7 +862,7 @@ extern "win64" fn device_find_controller_result(
         }
         write_out(
             device_id.cast::<[u8; DEVICE_ID_SIZE]>(),
-            [0u8; DEVICE_ID_SIZE],
+            crate::gdk_xs::GI_GAMEPAD_DEVICE_ID,
         );
         match take_done(block) {
             Some(d) => d.hr,

@@ -418,6 +418,7 @@ impl NativeShader {
         cfg.lds_dwords = m.lds_dwords;
         if m.num_user_sgprs > 0 {
             cfg.user_data_binding = Some((0, USER_DATA_BINDING));
+            cfg.dynamic_stride_base = Some(32);
             for k in 0..m.num_user_sgprs {
                 cfg.sgprs.push((k as u8, SgprInit::UserData(k)));
             }
@@ -510,6 +511,7 @@ impl NativeShader {
         infer: bool,
     ) -> Result<TableDiscovery, NativeError> {
         let mut cfg = self.translate_config();
+        cfg.dynamic_stride_base = None;
         cfg.tables = tables
             .iter()
             .map(|&sgpr| DescriptorTable {
@@ -571,7 +573,12 @@ impl NativeShader {
             if b.set != 0 {
                 return Err(NativeError::Layout(format!("set {} inattendu", b.set)));
             }
-            let resource = if b.binding == USER_DATA_BINDING {
+            let is_inline_sampler = b.kind == "sampler"
+                && t.info
+                    .inline_samplers
+                    .iter()
+                    .any(|s| s.binding == b.binding);
+            let resource = if b.binding == USER_DATA_BINDING || is_inline_sampler {
                 None
             } else if b.binding >= base && ((b.binding - base) as usize) < self.meta.resources.len()
             {
@@ -586,6 +593,7 @@ impl NativeShader {
             let ok = matches!(
                 (resource.map(|r| self.meta.resources[r].kind), b.kind),
                 (None, "storage_buffer")
+                    | (None, "sampler")
                     | (Some(NativeResourceKind::Buffer { .. }), "storage_buffer")
                     | (
                         Some(NativeResourceKind::Image),

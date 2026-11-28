@@ -12,40 +12,41 @@
 //! Signatures : `acphal.h`/`apu.h` GDK ne sont pas publics dans le détail ; les signatures
 //! ci-dessous sont **déduites** des sites d'appel observés (faits d'ABI mesurés, aucun code
 //! tiers repris) :
-//! - `HRESULT AcpHalCreate(void** out, UINT32 /*0*/)` — `*out` relu par l'appelant ; l'objet
-//!   retourné expose IUnknown, ses autres méthodes renvoient `E_NOTIMPL`.
-//! - `HRESULT AcpHalAllocateShapeContexts(void** out)` — même schéma : `*out` = bloc de
-//!   contextes zéro-initialisé ([`SHAPE_BLOCK_BYTES`] octets, aligné 128).
-//! - `HRESULT AcpHalReleaseShapeContexts(void* block)` — résultat ignoré par l'appelant.
-//! - `HRESULT ApuCreateHeap(UINT32 cachedSize?, UINT32 size)` — taille vue : `0x226e00`.
+//! - `HRESULT AcpHalCreate(void** out, UINT32 /*0*/)` — `*out` = interface `IAcpHal`
+//!   non dérivée d'`IUnknown` (slots 0..5 : `Connect`, `Disconnect`, `SubmitCommand`,
+//!   `GetNumMessages`, `PopMessage`, `Release`).
+//! - `HRESULT AcpHalAllocateShapeContexts(AcpShapeContexts* ctx)` — lit les 6 compteurs de
+//!   contextes (`+0x00..+0x14`) et remplit les 6 tableaux alignés 128 octets (`+0x18..+0x40`).
+//! - `HRESULT AcpHalReleaseShapeContexts(void)` — libère les blocs SHAPE alloués.
+//! - `HRESULT ApuCreateHeap(UINT32 cachedSize, UINT32 nonCachedSize)`.
 //! - `HRESULT ApuAlloc(void** va, APU_ADDRESS* pa /*NULL vu*/, UINT32 size, UINT32 align)`.
 //! - `HRESULT ApuFree(void* va)`.
 //! - `BOOL ApuIsVirtualAddressValid(const void* va, UINT32 size)` (octet booléen lu).
 //! - `APU_ADDRESS ApuMapVirtualAddress(const void* va, UINT32 size)` / `void* ApuMapApuAddress(APU_ADDRESS)`.
-//! - `HANDLE XApuConnect(void)`, `HRESULT XApuDisconnect(HANDLE, UINT32)`,
+//! - `HRESULT XApuConnect(const void* cfg1, const void* cfg2, HANDLE* outHandle)`,
+//!   `HRESULT XApuDisconnect(HANDLE)`,
 //!   `HRESULT XApuEnqueueCommand(HANDLE, const void* cmd, UINT32 flags)`,
-//!   `HRESULT XApuDequeueResult(HANDLE, XAPU_RESULT* out)` (négatif = aucun résultat),
+//!   `HRESULT XApuDequeueResult(HANDLE, XApuResult* out)` (négatif = aucun résultat),
 //!   `UINT32 XApuGetResultCount(HANDLE)`.
 //! - `HRESULT XDspActivate(...)`, `HRESULT XDspDeactivate(...)`,
-//!   `HRESULT XDspConnectWithMaximumStreamLimit(?, ?, ?, UINT32 maxStreams)`,
+//!   `HRESULT XDspConnectWithMaximumStreamLimit(void* ringBuf, UINT32 ringSize, UINT32 streamLimit, UINT32 maxStreams, UINT32 flags, HANDLE* outHandle)`,
 //!   `HRESULT XDspDisconnect(HANDLE)`, `HRESULT XDspSubmitCommand(HANDLE, const void* cmd)`.
 
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use core::mem::offset_of;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use sb_common::abi::{
-    E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, HResult, S_OK, WIN_FALSE,
-    WIN_TRUE, WinBool,
+    E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, HResult, S_OK, WIN_FALSE, WIN_TRUE, WinBool,
 };
 use sb_common::{ffi_guard, sb_debug, sb_fixme};
 
 use super::plausible_ptr;
-use crate::com::{Guid, IID_IUNKNOWN};
 
 const CHANNEL: &str = "xbox_apu";
 
@@ -346,9 +347,6 @@ pub(crate) extern "win64" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 
 // ==================== AcpHal ====================
 
-/// Taille du bloc de contextes SHAPE (disposition non publique : généreuse et zéro-initialisée).
-pub const SHAPE_BLOCK_BYTES: usize = 256 * 1024;
-
 /// Ligne de cache de 128 octets (alignement des contextes SHAPE).
 #[repr(C, align(128))]
 #[derive(Clone, Copy)]
@@ -356,70 +354,180 @@ struct CacheLine([u8; 128]);
 
 const _: () = assert!(size_of::<CacheLine>() == 128 && align_of::<CacheLine>() == 128);
 
-/// Blocs de contextes SHAPE vivants (adresse -> stockage aligné sur 128 octets).
-static SHAPE_BLOCKS: LazyLock<Mutex<HashMap<usize, Box<[CacheLine]>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Structure `ACP_SHAPE_CONTEXTS` passée à `AcpHalAllocateShapeContexts` (`acphal.h`) :
+/// - `+0x00..+0x14` : nombres de contextes demandés (SRC, EQ/Comp, Filt/Vol, DMA, XMA, PCM) ;
+/// - `+0x18..+0x40` : pointeurs remplis vers les tableaux de contextes (alignés 128 octets).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AcpShapeContexts {
+    pub num_src_contexts: u32,
+    pub num_eq_comp_contexts: u32,
+    pub num_filt_vol_contexts: u32,
+    pub num_dma_contexts: u32,
+    pub num_xma_contexts: u32,
+    pub num_pcm_contexts: u32,
+    pub src_context_array: *mut c_void,
+    pub eq_comp_context_array: *mut c_void,
+    pub filt_vol_context_array: *mut c_void,
+    pub dma_context_array: *mut c_void,
+    pub xma_context_array: *mut c_void,
+    pub pcm_context_array: *mut c_void,
+}
 
-pub(crate) extern "win64" fn AcpHalAllocateShapeContexts(out: *mut *mut c_void) -> HResult {
+impl Default for AcpShapeContexts {
+    fn default() -> Self {
+        Self {
+            num_src_contexts: 0,
+            num_eq_comp_contexts: 0,
+            num_filt_vol_contexts: 0,
+            num_dma_contexts: 0,
+            num_xma_contexts: 0,
+            num_pcm_contexts: 0,
+            src_context_array: core::ptr::null_mut(),
+            eq_comp_context_array: core::ptr::null_mut(),
+            filt_vol_context_array: core::ptr::null_mut(),
+            dma_context_array: core::ptr::null_mut(),
+            xma_context_array: core::ptr::null_mut(),
+            pcm_context_array: core::ptr::null_mut(),
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<AcpShapeContexts>() == 0x48);
+    assert!(offset_of!(AcpShapeContexts, num_xma_contexts) == 0x10);
+    assert!(offset_of!(AcpShapeContexts, src_context_array) == 0x18);
+    assert!(offset_of!(AcpShapeContexts, xma_context_array) == 0x38);
+    assert!(offset_of!(AcpShapeContexts, pcm_context_array) == 0x40);
+};
+
+/// Blocs de contextes SHAPE vivants (stockage aligné sur 128 octets).
+static SHAPE_BLOCKS: LazyLock<Mutex<Vec<Box<[CacheLine]>>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn alloc_shape_array(count: u32, blocks: &mut Vec<Box<[CacheLine]>>) -> *mut c_void {
+    if count == 0 {
+        return core::ptr::null_mut();
+    }
+    // 128 octets par contexte (suffisant pour les contextes XMA de 64 o et les autres contextes SHAPE).
+    let lines = (count as usize).min(65_536);
+    let mut block = vec![CacheLine([0; 128]); lines].into_boxed_slice();
+    let p = block.as_mut_ptr().cast::<c_void>();
+    blocks.push(block);
+    p
+}
+
+pub(crate) extern "win64" fn AcpHalAllocateShapeContexts(
+    contexts: *mut AcpShapeContexts,
+) -> HResult {
     ffi_guard!(CHANNEL, "AcpHalAllocateShapeContexts", E_OUTOFMEMORY, {
-        if !plausible_ptr(out) {
+        if !plausible_ptr(contexts) {
             return E_POINTER;
         }
-        let mut block = vec![CacheLine([0; 128]); SHAPE_BLOCK_BYTES / 128].into_boxed_slice();
-        let p = block.as_mut_ptr().cast::<c_void>();
-        SHAPE_BLOCKS.lock().insert(p as usize, block);
-        // SAFETY: pointeur de sortie validé.
-        unsafe { *out = p };
+        // SAFETY: `contexts` vérifié comme pointeur lisible/inscriptible vers `AcpShapeContexts`.
+        let ctx = unsafe { &mut *contexts };
+        let mut blocks = SHAPE_BLOCKS.lock();
+        ctx.src_context_array = alloc_shape_array(ctx.num_src_contexts, &mut blocks);
+        ctx.eq_comp_context_array = alloc_shape_array(ctx.num_eq_comp_contexts, &mut blocks);
+        ctx.filt_vol_context_array = alloc_shape_array(ctx.num_filt_vol_contexts, &mut blocks);
+        ctx.dma_context_array = alloc_shape_array(ctx.num_dma_contexts, &mut blocks);
+        ctx.xma_context_array = alloc_shape_array(ctx.num_xma_contexts, &mut blocks);
+        ctx.pcm_context_array = alloc_shape_array(ctx.num_pcm_contexts, &mut blocks);
+        sb_debug!(
+            CHANNEL,
+            "AcpHalAllocateShapeContexts(src={}, eq={}, filt={}, dma={}, xma={}, pcm={}) -> S_OK (xma={:p})",
+            ctx.num_src_contexts,
+            ctx.num_eq_comp_contexts,
+            ctx.num_filt_vol_contexts,
+            ctx.num_dma_contexts,
+            ctx.num_xma_contexts,
+            ctx.num_pcm_contexts,
+            ctx.xma_context_array
+        );
         S_OK
     })
 }
 
-pub(crate) extern "win64" fn AcpHalReleaseShapeContexts(block: *mut c_void) -> HResult {
-    ffi_guard!(CHANNEL, "AcpHalReleaseShapeContexts", E_INVALIDARG, {
-        if SHAPE_BLOCKS.lock().remove(&(block as usize)).is_some() {
-            S_OK
-        } else {
-            E_INVALIDARG
-        }
+pub(crate) extern "win64" fn AcpHalReleaseShapeContexts() -> HResult {
+    ffi_guard!(CHANNEL, "AcpHalReleaseShapeContexts", S_OK, {
+        SHAPE_BLOCKS.lock().clear();
+        S_OK
     })
 }
 
 const ACP_SLOTS: usize = 19;
 
+/// Objet `IAcpHal` (non dérivé de `IUnknown` — vtable `acphal.h`) :
+/// - slot 0 (`+0x00`) : `Connect(UINT32 cmdQueueLen, UINT32 msgQueueLen) -> HRESULT`
+/// - slot 1 (`+0x08`) : `Disconnect() -> HRESULT`
+/// - slot 2 (`+0x10`) : `SubmitCommand(type, id, flags, data, size) -> HRESULT`
+/// - slot 3 (`+0x18`) : `GetNumMessages() -> UINT32`
+/// - slot 4 (`+0x20`) : `PopMessage(ACP_MESSAGE*) -> bool`
+/// - slot 5 (`+0x28`) : `Release() -> ULONG`
 #[repr(C)]
 struct AcpHalObject {
     vtbl: *const [usize; ACP_SLOTS],
     refs: AtomicU32,
+    connected: std::sync::atomic::AtomicBool,
 }
 
-extern "win64" fn acp_qi(
+extern "win64" fn acp_connect(
     this: *mut AcpHalObject,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
+    cmd_queue_len: u32,
+    msg_queue_len: u32,
 ) -> HResult {
-    ffi_guard!(CHANNEL, "IAcpHal::QueryInterface", E_NOINTERFACE, {
-        if ppv.is_null() {
+    ffi_guard!(CHANNEL, "IAcpHal::Connect", E_INVALIDARG, {
+        if this.is_null() {
             return E_POINTER;
         }
-        // SAFETY: `ppv` non-nul ; `riid` vérifié avant lecture ; `this` est notre objet.
-        unsafe {
-            if !riid.is_null() && *riid == IID_IUNKNOWN && !this.is_null() {
-                (*this).refs.fetch_add(1, Ordering::AcqRel);
-                *ppv = this.cast();
-                return S_OK;
-            }
-            *ppv = core::ptr::null_mut();
-        }
-        E_NOINTERFACE
+        // SAFETY: `this` vérifié non-nul, objet créé par `AcpHalCreate`.
+        unsafe { (*this).connected.store(true, Ordering::Release) };
+        sb_debug!(
+            CHANNEL,
+            "IAcpHal::Connect(cmd_q={cmd_queue_len:#x}, msg_q={msg_queue_len:#x}) -> S_OK"
+        );
+        S_OK
     })
 }
 
-extern "win64" fn acp_add_ref(this: *mut AcpHalObject) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` est notre objet.
-    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
+extern "win64" fn acp_disconnect(this: *mut AcpHalObject) -> HResult {
+    ffi_guard!(CHANNEL, "IAcpHal::Disconnect", E_INVALIDARG, {
+        if this.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: `this` vérifié non-nul, objet créé par `AcpHalCreate`.
+        unsafe { (*this).connected.store(false, Ordering::Release) };
+        sb_debug!(CHANNEL, "IAcpHal::Disconnect() -> S_OK");
+        S_OK
+    })
+}
+
+extern "win64" fn acp_submit_command(
+    this: *mut AcpHalObject,
+    cmd_type: u32,
+    cmd_id: u32,
+    flags: u32,
+    _data: *const c_void,
+    data_size: u32,
+) -> HResult {
+    ffi_guard!(CHANNEL, "IAcpHal::SubmitCommand", E_INVALIDARG, {
+        if this.is_null() {
+            return E_POINTER;
+        }
+        sb_debug!(
+            CHANNEL,
+            "IAcpHal::SubmitCommand(type={cmd_type}, id={cmd_id:#x}, flags={flags:#x}, size={data_size}) -> S_OK"
+        );
+        S_OK
+    })
+}
+
+extern "win64" fn acp_get_num_messages(_this: *mut AcpHalObject) -> u32 {
+    0
+}
+
+extern "win64" fn acp_pop_message(_this: *mut AcpHalObject, _out_msg: *mut c_void) -> u8 {
+    0
 }
 
 extern "win64" fn acp_release(this: *mut AcpHalObject) -> u32 {
@@ -443,9 +551,12 @@ extern "win64" fn acp_not_impl(_this: *mut AcpHalObject) -> HResult {
 
 static ACP_VTBL: LazyLock<[usize; ACP_SLOTS]> = LazyLock::new(|| {
     let mut v = [acp_not_impl as *const () as usize; ACP_SLOTS];
-    v[0] = acp_qi as *const () as usize;
-    v[1] = acp_add_ref as *const () as usize;
-    v[2] = acp_release as *const () as usize;
+    v[0] = acp_connect as *const () as usize;
+    v[1] = acp_disconnect as *const () as usize;
+    v[2] = acp_submit_command as *const () as usize;
+    v[3] = acp_get_num_messages as *const () as usize;
+    v[4] = acp_pop_message as *const () as usize;
+    v[5] = acp_release as *const () as usize;
     v
 });
 
@@ -457,6 +568,7 @@ pub(crate) extern "win64" fn AcpHalCreate(out: *mut *mut c_void, _reserved: u32)
         let obj = Box::new(AcpHalObject {
             vtbl: &raw const *ACP_VTBL,
             refs: AtomicU32::new(1),
+            connected: std::sync::atomic::AtomicBool::new(false),
         });
         // SAFETY: pointeur de sortie validé.
         unsafe { *out = Box::into_raw(obj).cast() };
@@ -492,21 +604,28 @@ pub(crate) fn acphal_exports() -> HashMap<&'static str, usize> {
 
 // ==================== xapu (file de commandes + file de résultats) ====================
 
-/// Résultat de commande (*déduit*) : jeton = n° de séquence de la commande (1-based),
-/// `status` = HRESULT de complétion, `command_type` = premier UINT32 de la commande.
+/// Résultat de commande `XApuDequeueResult` :
+/// - `+0x00` : `command_type` (`1`, `2`, `3`, `5`...), recopié depuis `cmd+0x00` ;
+/// - `+0x04` : `context_id` (index de contexte codec), recopié depuis `cmd+0x04` ;
+/// - `+0x08` : `status` (`S_OK`) ;
+/// - `+0x0C` : `reserved` (`0`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct XApuResult {
-    pub token: u64,
-    pub status: i32,
     pub command_type: u32,
+    pub context_id: u32,
+    pub status: i32,
+    pub reserved: u32,
 }
 
-const _: () = assert!(size_of::<XApuResult>() == 16);
+const _: () = {
+    assert!(size_of::<XApuResult>() == 16);
+    assert!(offset_of!(XApuResult, command_type) == 0);
+    assert!(offset_of!(XApuResult, context_id) == 4);
+};
 
 #[derive(Default)]
 struct XApuConn {
-    next_token: u64,
     results: VecDeque<XApuResult>,
 }
 
@@ -518,17 +637,27 @@ fn new_handle() -> usize {
     NEXT_HANDLE.fetch_add(4, Ordering::Relaxed)
 }
 
-/// `HANDLE XApuConnect(void)` — retourne le handle de connexion (jamais NULL).
-pub(crate) extern "win64" fn XApuConnect() -> usize {
-    ffi_guard!(CHANNEL, "XApuConnect", 0, {
+/// `HRESULT XApuConnect(const void* cfg1, const void* cfg2, HANDLE* outHandle)`.
+pub(crate) extern "win64" fn XApuConnect(
+    _cfg1: *const c_void,
+    _cfg2: *const c_void,
+    out_handle: *mut usize,
+) -> HResult {
+    ffi_guard!(CHANNEL, "XApuConnect", E_OUTOFMEMORY, {
+        if !plausible_ptr(out_handle) {
+            return E_POINTER;
+        }
         let h = new_handle();
         XAPU.lock().insert(h, XApuConn::default());
-        h
+        // SAFETY: `out_handle` validé comme pointeur inscriptible.
+        unsafe { *out_handle = h };
+        sb_debug!(CHANNEL, "XApuConnect() -> S_OK (handle={h:#x})");
+        S_OK
     })
 }
 
-/// `HRESULT XApuDisconnect(HANDLE, UINT32 /*0x20 vu, ignoré*/)`.
-pub(crate) extern "win64" fn XApuDisconnect(h: usize, _flags: u32) -> HResult {
+/// `HRESULT XApuDisconnect(HANDLE)`.
+pub(crate) extern "win64" fn XApuDisconnect(h: usize) -> HResult {
     ffi_guard!(CHANNEL, "XApuDisconnect", E_HANDLE, {
         if XAPU.lock().remove(&h).is_some() {
             S_OK
@@ -539,7 +668,8 @@ pub(crate) extern "win64" fn XApuDisconnect(h: usize, _flags: u32) -> HResult {
 }
 
 /// `HRESULT XApuEnqueueCommand(HANDLE, const void* command, UINT32 flags /*0 vu*/)`.
-/// Complétée immédiatement (aucune APU matérielle) : résultat `S_OK` « sans traitement ».
+/// Complétée immédiatement (aucune APU matérielle) : recopie `command_type` (`+0x00`) et
+/// `context_id` (`+0x04`) pour que `XApuDequeueResult` fasse avancer la machine à états codec.
 pub(crate) extern "win64" fn XApuEnqueueCommand(
     h: usize,
     cmd: *const c_void,
@@ -553,13 +683,15 @@ pub(crate) extern "win64" fn XApuEnqueueCommand(
         let Some(conn) = map.get_mut(&h) else {
             return E_HANDLE;
         };
-        // SAFETY: `cmd` validé ; toute commande APU débute par un en-tête d'au moins 4 octets.
-        let ty = unsafe { cmd.cast::<u32>().read_unaligned() };
-        conn.next_token += 1;
+        // SAFETY: `cmd` validé ; toute commande XApu débute par `(command_type: u32, context_id: u32)`.
+        let command_type = unsafe { cmd.cast::<u32>().read_unaligned() };
+        // SAFETY: idem pour le champ `+0x04` (`context_id`).
+        let context_id = unsafe { cmd.cast::<u32>().add(1).read_unaligned() };
         conn.results.push_back(XApuResult {
-            token: conn.next_token,
+            command_type,
+            context_id,
             status: S_OK,
-            command_type: ty,
+            reserved: 0,
         });
         S_OK
     })
@@ -610,12 +742,13 @@ pub(crate) fn xapu_exports() -> HashMap<&'static str, usize> {
 
 // ==================== chad (XDsp*) ====================
 
-static DSP_ACTIVE: AtomicU32 = AtomicU32::new(0);
+static DSP_ACTIVE_STREAMS: AtomicU32 = AtomicU32::new(0);
+static XDSP_HANDLES: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// `HRESULT XDspActivate(...)` — arguments non lus ; active le DSP logiciel.
+/// `HRESULT XDspActivate(...)` — active un flux DSP (émulé en logiciel).
 pub(crate) extern "win64" fn XDspActivate() -> HResult {
     ffi_guard!(CHANNEL, "XDspActivate", E_OUTOFMEMORY, {
-        DSP_ACTIVE.store(1, Ordering::Release);
+        DSP_ACTIVE_STREAMS.fetch_add(1, Ordering::AcqRel);
         S_OK
     })
 }
@@ -623,50 +756,64 @@ pub(crate) extern "win64" fn XDspActivate() -> HResult {
 /// `HRESULT XDspDeactivate(...)`.
 pub(crate) extern "win64" fn XDspDeactivate() -> HResult {
     ffi_guard!(CHANNEL, "XDspDeactivate", E_OUTOFMEMORY, {
-        if DSP_ACTIVE.swap(0, Ordering::AcqRel) == 0 {
-            E_NOT_VALID_STATE
-        } else {
+        let _ = DSP_ACTIVE_STREAMS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        S_OK
+    })
+}
+
+/// `HRESULT XDspConnectWithMaximumStreamLimit(void* ringBuf, UINT32 ringSize, UINT32 streamLimit, UINT32 maxStreams, UINT32 flags, HANDLE* outHandle)`.
+pub(crate) extern "win64" fn XDspConnectWithMaximumStreamLimit(
+    ring_buf: *mut c_void,
+    ring_size: u32,
+    stream_limit: u32,
+    max_streams: u32,
+    flags: u32,
+    out_handle: *mut usize,
+) -> HResult {
+    ffi_guard!(
+        CHANNEL,
+        "XDspConnectWithMaximumStreamLimit",
+        E_OUTOFMEMORY,
+        {
+            if !plausible_ptr(out_handle) {
+                return E_POINTER;
+            }
+            let h = new_handle();
+            XDSP_HANDLES.lock().insert(h);
+            // SAFETY: `out_handle` vérifié comme pointeur inscriptible.
+            unsafe { *out_handle = h };
+            sb_debug!(
+                CHANNEL,
+                "XDspConnectWithMaximumStreamLimit(buf={ring_buf:p}, sz={ring_size:#x}, limit={stream_limit}, max={max_streams}, flags={flags:#x}) -> S_OK (handle={h:#x})"
+            );
             S_OK
         }
-    })
+    )
 }
 
-/// `HRESULT XDspConnectWithMaximumStreamLimit(?, ?, ?, UINT32 maxStreams /*0x80 vu*/)`.
-///
-/// Échec documenté : la position du paramètre de sortie (handle) parmi les trois premiers
-/// arguments n'est pas connue publiquement ; plutôt que d'écrire à l'aveugle ou de renvoyer
-/// un faux succès sans handle, on renvoie `E_NOTIMPL` (l'appelant dispose d'un chemin
-/// d'échec et retombe sur le mixage logiciel XAudio2).
-pub(crate) extern "win64" fn XDspConnectWithMaximumStreamLimit(
-    _a: usize,
-    _b: usize,
-    _c: usize,
-    max_streams: u32,
-) -> HResult {
-    ffi_guard!(CHANNEL, "XDspConnectWithMaximumStreamLimit", E_NOTIMPL, {
-        if DSP_ACTIVE.load(Ordering::Acquire) == 0 {
-            return E_NOT_VALID_STATE;
+/// `HRESULT XDspDisconnect(HANDLE)`.
+pub(crate) extern "win64" fn XDspDisconnect(h: usize) -> HResult {
+    ffi_guard!(CHANNEL, "XDspDisconnect", E_HANDLE, {
+        if XDSP_HANDLES.lock().remove(&h) {
+            S_OK
+        } else {
+            E_HANDLE
         }
-        sb_fixme!(
-            CHANNEL,
-            "XDspConnectWithMaximumStreamLimit(max {max_streams}) : DSP matériel indisponible -> E_NOTIMPL"
-        );
-        E_NOTIMPL
     })
 }
 
-/// `HRESULT XDspDisconnect(HANDLE)` — aucun handle n'étant jamais émis : `E_HANDLE`.
-pub(crate) extern "win64" fn XDspDisconnect(_h: usize) -> HResult {
-    ffi_guard!(CHANNEL, "XDspDisconnect", E_HANDLE, { E_HANDLE })
-}
-
-/// `HRESULT XDspSubmitCommand(HANDLE, const void* cmd)` — aucun handle valide : `E_HANDLE`.
-pub(crate) extern "win64" fn XDspSubmitCommand(_h: usize, cmd: *const c_void) -> HResult {
+/// `HRESULT XDspSubmitCommand(HANDLE, const void* cmd)` — accepté sans effet (pas de DSP matériel).
+pub(crate) extern "win64" fn XDspSubmitCommand(h: usize, cmd: *const c_void) -> HResult {
     ffi_guard!(CHANNEL, "XDspSubmitCommand", E_HANDLE, {
         if !plausible_ptr(cmd) {
             return E_INVALIDARG;
         }
-        E_HANDLE
+        if XDSP_HANDLES.lock().contains(&h) {
+            S_OK
+        } else {
+            E_HANDLE
+        }
     })
 }
 
@@ -743,33 +890,77 @@ mod tests {
         let mut obj: *mut c_void = core::ptr::null_mut();
         assert_eq!(AcpHalCreate(core::ptr::null_mut(), 0), E_POINTER);
         assert_eq!(AcpHalCreate(&mut obj, 0), S_OK);
-        // SAFETY: objet COM retourné ci-dessus ; slot 2 = Release, slot 5 = méthode privée.
+        // SAFETY: `IAcpHal` retourné ci-dessus (0=Connect, 1=Disconnect, 2=SubmitCommand,
+        // 3=GetNumMessages, 4=PopMessage, 5=Release, 6+=E_NOTIMPL).
         unsafe {
             let vt = *obj.cast::<*const usize>();
-            let release: extern "win64" fn(*mut c_void) -> u32 = core::mem::transmute(*vt.add(2));
-            let other: extern "win64" fn(*mut c_void) -> HResult = core::mem::transmute(*vt.add(5));
+            let connect: extern "win64" fn(*mut c_void, u32, u32) -> HResult =
+                core::mem::transmute(*vt);
+            let disconnect: extern "win64" fn(*mut c_void) -> HResult =
+                core::mem::transmute(*vt.add(1));
+            let submit: extern "win64" fn(
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                *const c_void,
+                u32,
+            ) -> HResult = core::mem::transmute(*vt.add(2));
+            let num_msgs: extern "win64" fn(*mut c_void) -> u32 = core::mem::transmute(*vt.add(3));
+            let pop_msg: extern "win64" fn(*mut c_void, *mut c_void) -> u8 =
+                core::mem::transmute(*vt.add(4));
+            let release: extern "win64" fn(*mut c_void) -> u32 = core::mem::transmute(*vt.add(5));
+            let other: extern "win64" fn(*mut c_void) -> HResult = core::mem::transmute(*vt.add(6));
+            let payload = 0xC0u32;
+            assert_eq!(connect(obj, 0x1000, 0x1000), S_OK);
+            assert_eq!(
+                submit(
+                    obj,
+                    2,
+                    0xF0F0_F0F0,
+                    u32::MAX,
+                    (&raw const payload).cast(),
+                    0
+                ),
+                S_OK
+            );
+            assert_eq!(num_msgs(obj), 0);
+            assert_eq!(pop_msg(obj, core::ptr::null_mut()), 0);
             assert_eq!(other(obj), E_NOTIMPL);
+            assert_eq!(disconnect(obj), S_OK);
             assert_eq!(release(obj), 0);
         }
-        let mut block: *mut c_void = core::ptr::null_mut();
-        assert_eq!(AcpHalAllocateShapeContexts(&mut block), S_OK);
-        assert!(!block.is_null());
-        assert_eq!(block as usize % 128, 0);
-        // SAFETY: bloc de SHAPE_BLOCK_BYTES octets alloué ci-dessus.
+        let mut ctx = AcpShapeContexts {
+            num_xma_contexts: 0x15E,
+            ..AcpShapeContexts::default()
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut ctx), S_OK);
+        assert_eq!(ctx.num_xma_contexts, 0x15E);
+        assert!(ctx.src_context_array.is_null());
+        assert!(!ctx.xma_context_array.is_null());
+        assert_eq!(ctx.xma_context_array as usize % 128, 0);
+        // SAFETY: 0x15E contextes de 128 octets alloués ci-dessus (couvre largement 64 o/contexte).
         assert!(
-            unsafe { core::slice::from_raw_parts(block.cast::<u8>(), SHAPE_BLOCK_BYTES) }
+            unsafe { core::slice::from_raw_parts(ctx.xma_context_array.cast::<u8>(), 0x15E * 64) }
                 .iter()
                 .all(|&b| b == 0)
         );
-        assert_eq!(AcpHalReleaseShapeContexts(block), S_OK);
-        assert_eq!(AcpHalReleaseShapeContexts(block), E_INVALIDARG);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
     }
 
     #[test]
     fn xapu_enqueue_dequeue_counts() {
-        let h = XApuConnect();
+        let mut h = 0usize;
+        assert_eq!(
+            XApuConnect(core::ptr::null(), core::ptr::null(), core::ptr::null_mut()),
+            E_POINTER
+        );
+        assert_eq!(
+            XApuConnect(core::ptr::null(), core::ptr::null(), &mut h),
+            S_OK
+        );
         assert_ne!(h, 0);
-        let cmd = [7u32, 1, 2, 3];
+        let cmd = [1u32, 42, 0, 0];
         for _ in 0..3 {
             assert_eq!(XApuEnqueueCommand(h, cmd.as_ptr().cast(), 0), S_OK);
         }
@@ -779,31 +970,57 @@ mod tests {
         assert_eq!(
             r,
             XApuResult {
-                token: 1,
+                command_type: 1,
+                context_id: 42,
                 status: S_OK,
-                command_type: 7
+                reserved: 0,
             }
         );
         assert_eq!(XApuDequeueResult(h, &mut r), S_OK);
         assert_eq!(XApuDequeueResult(h, &mut r), S_OK);
-        assert_eq!(r.token, 3);
         assert_eq!(XApuDequeueResult(h, &mut r), E_PENDING);
         assert_eq!(XApuGetResultCount(h), 0);
-        assert_eq!(XApuDisconnect(h, 0x20), S_OK);
+        assert_eq!(XApuDisconnect(h), S_OK);
         assert_eq!(XApuEnqueueCommand(h, cmd.as_ptr().cast(), 0), E_HANDLE);
-        assert_eq!(XApuDisconnect(h, 0x20), E_HANDLE);
+        assert_eq!(XApuDisconnect(h), E_HANDLE);
     }
 
     #[test]
-    fn chad_dsp_fails_cleanly() {
+    fn chad_dsp_connect_submit_disconnect() {
+        let mut ring = [0u8; 64];
         let cmd = [1u8; 8];
+        let mut h = 0usize;
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                ring.as_mut_ptr().cast(),
+                ring.len() as u32,
+                0x1E,
+                0x80,
+                1,
+                core::ptr::null_mut(),
+            ),
+            E_POINTER
+        );
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                ring.as_mut_ptr().cast(),
+                ring.len() as u32,
+                0x1E,
+                0x80,
+                1,
+                &mut h,
+            ),
+            S_OK
+        );
+        assert_ne!(h, 0);
         assert_eq!(XDspActivate(), S_OK);
-        assert_eq!(XDspConnectWithMaximumStreamLimit(0, 0, 0, 0x80), E_NOTIMPL);
+        assert_eq!(XDspSubmitCommand(h, cmd.as_ptr().cast()), S_OK);
         assert_eq!(
             XDspSubmitCommand(0x1234_5678, cmd.as_ptr().cast()),
             E_HANDLE
         );
-        assert_eq!(XDspDisconnect(0x1234_5678), E_HANDLE);
+        assert_eq!(XDspDisconnect(h), S_OK);
+        assert_eq!(XDspDisconnect(h), E_HANDLE);
         assert_eq!(XDspDeactivate(), S_OK);
     }
 }

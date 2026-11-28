@@ -138,7 +138,12 @@ impl Tr<'_> {
     /// Inférence par l'usage : `orig` (paire de user-SGPR intacte) devient une table si
     /// `TranslateConfig::infer_tables` est actif et que la paire n'est ni un pointeur ni une
     /// ressource déclarés.
-    fn infer_table(&mut self, orig: u8, widened: bool) -> Option<DescriptorTable> {
+    fn infer_table(
+        &mut self,
+        orig: u8,
+        widened: bool,
+        fresh_user: bool,
+    ) -> Option<DescriptorTable> {
         let inf = self.cfg.infer_tables?;
         let is_user = |r: u8| {
             self.cfg
@@ -146,10 +151,19 @@ impl Tr<'_> {
                 .iter()
                 .any(|(s, init)| *s == r && matches!(init, SgprInit::UserData(_)))
         };
+        // Élargissement 32→64 bits sur place (très fréquent dans les VS/PS FSPX console) :
+        // `s[orig]` reste un user-SGPR non écrit, tandis que `s[orig+1]` reçoit les 32 bits
+        // hauts constants via `s_mov_b32` / `s_movk_i32`.
+        let in_place_widened = matches!(
+            self.last_writer.get(&orig.wrapping_add(1)),
+            Some(&"s_mov_b32" | &"s_movk_i32")
+        );
+        let w = widened || in_place_widened;
+        let orig_ok = !self.last_writer.contains_key(&orig) || (widened && fresh_user);
         if !is_user(orig)
-            || !(widened || is_user(orig.wrapping_add(1)))
-            || self.last_writer.contains_key(&orig)
-            || (!widened && self.last_writer.contains_key(&orig.wrapping_add(1)))
+            || !(w || is_user(orig.wrapping_add(1)))
+            || !orig_ok
+            || (!w && self.last_writer.contains_key(&orig.wrapping_add(1)))
         {
             return None;
         }
@@ -198,6 +212,47 @@ impl Tr<'_> {
             };
         }
         let Some(&(t, off)) = self.desc_words.get(&n) else {
+            // Échantillonneur statique `S#` construit en constantes dans `s[n..n+4]` via
+            // `s_mov_b32` / `s_mov_b64` / `s_movk_i32` (cas standard D3D12 Static Samplers).
+            let inline_count = (0..4u8)
+                .filter(|&j| self.sgpr_const.contains_key(&(n + j)))
+                .count();
+            let none_from_mem = (0..4u8).all(|j| {
+                !self.desc_words.contains_key(&(n + j)) && !self.ptr_loaded.contains_key(&(n + j))
+            });
+            if kind == DescKind::Sampler && inline_count >= 2 && none_from_mem {
+                let words = [
+                    self.sgpr_const.get(&n).copied().unwrap_or(0),
+                    self.sgpr_const.get(&(n + 1)).copied().unwrap_or(0),
+                    self.sgpr_const.get(&(n + 2)).copied().unwrap_or(0),
+                    self.sgpr_const.get(&(n + 3)).copied().unwrap_or(0),
+                ];
+                let base_b = match self.cfg.stage {
+                    super::translate::Stage::Fragment => 97u32,
+                    _ => 65u32,
+                };
+                let binding = if let Some(existing) =
+                    self.info.inline_samplers.iter().find(|s| s.words == words)
+                {
+                    existing.binding
+                } else {
+                    let b = base_b + self.info.inline_samplers.len() as u32;
+                    self.info
+                        .inline_samplers
+                        .push(super::translate::InlineSamplerUse {
+                            words,
+                            set: 0,
+                            binding: b,
+                        });
+                    b
+                };
+                return Ok(ResRef {
+                    kind: ResourceKind::Sampler,
+                    set: 0,
+                    binding,
+                    size: 4,
+                });
+            }
             return err(format!(
                 "{ctx} : {} dans s[{n}:{}] non résolu : {}",
                 kind.label(),
@@ -206,7 +261,13 @@ impl Tr<'_> {
             ));
         };
         for j in 1..words {
-            if self.desc_words.get(&(n + j)) != Some(&(t, off + 4 * i64::from(j))) {
+            let expected = (t, off + 4 * i64::from(j));
+            let actual = self.desc_words.get(&(n + j)).copied();
+            // Pour un V# (tampon), le compilateur RDNA 2 peut ne charger que l'adresse 64 bits
+            // ou retoucher les mots de taille/format (`j >= 1`) par ALU scalaire (`s_mov_b32`,
+            // `s_and_b32`, `s_or_b32`) sans charger d'une autre entrée de table.
+            let patched_vsharp = kind == DescKind::Buffer && actual.is_none();
+            if actual != Some(expected) && !patched_vsharp {
                 return err(format!(
                     "{ctx} : {} dans s[{n}:{}] mal formé : les mots ne viennent pas d'offsets contigus de la table s[{t}:{}] ({})",
                     kind.label(),
@@ -318,6 +379,7 @@ impl Tr<'_> {
                 Some(Src::InlineInt(v)) => Some(i64::from(v)),
                 Some(Src::Literal(v)) => Some(i64::from(v)),
                 Some(Src::Null) => Some(0),
+                Some(Src::Sgpr(s)) => self.sgpr_const.get(&s).map(|&v| i64::from(v)),
                 _ => None,
             }
         } else {
@@ -338,11 +400,12 @@ impl Tr<'_> {
                 return Ok(());
             }
         }
-        // 2. table de descripteurs : on associe les SGPR de destination aux ressources chargées
+        // 2. table de descripteurs : on résout la table AVANT `clobber(dcode, count)` afin que
+        //    `s_load_dwordx4 s[8:11], s[8:9], null` (qui écrase sa propre base) puisse inférer
+        //    `s[8:9]` tant que `s8` est encore un user-SGPR non écrit.
         let lo = eff_imm.saturating_add(const_soff.unwrap_or(0));
         let hi = lo + 4 * count as i64;
-        let mut found = false;
-        self.clobber(dcode, count);
+        let mut explicit_hits: Vec<(u8, ResRef)> = Vec::new();
         for r in &cfg.resources {
             if let ResourceLoc::Table {
                 table_sgpr,
@@ -357,13 +420,14 @@ impl Tr<'_> {
                     && const_soff.is_some()
                 {
                     let sgpr = dcode + ((off - lo) / 4) as usize;
-                    self.res_map.insert(sgpr as u8, res_ref(r));
-                    found = true;
+                    explicit_hits.push((sgpr as u8, res_ref(r)));
                 }
             }
         }
-        // 3. table déclarée (`TranslateConfig::tables`) : les mots chargés sont des mots de
-        //    descripteurs ; leur nature (V#/T#/S#) est décidée à l'usage.
+        let found = !explicit_hits.is_empty();
+        // 3. table déclarée (`TranslateConfig::tables`) ou inférée (`infer_table`) : les mots
+        //    chargés sont des mots de descripteurs ; leur nature (V#/T#/S#) est décidée à l'usage.
+        let fresh_user = self.sgpr_alias_fresh_user.get(&n).copied().unwrap_or(false);
         let tbl = self
             .find_table(orig)
             .or_else(|| self.find_table(n))
@@ -371,9 +435,13 @@ impl Tr<'_> {
                 if found {
                     None
                 } else {
-                    self.infer_table(orig, orig != n)
+                    self.infer_table(orig, orig != n, fresh_user)
                 }
             });
+        self.clobber(dcode, count);
+        for (sgpr, rr) in explicit_hits {
+            self.res_map.insert(sgpr, rr);
+        }
         if let Some(tbl) = tbl {
             let Some(cs) = const_soff else {
                 return err(format!(
@@ -525,14 +593,25 @@ impl Tr<'_> {
                 addr = self.op2(OP_IADD, Sc::U32, addr, v);
             }
             if let Some(r) = idx_reg {
-                if stride == 0 {
-                    return err(format!(
-                        "{name} : accès idxen sur un buffer de stride 0 (déclarez `Resource::Buffer {{ stride }}` ou `DescriptorTable::buffer_stride`)"
-                    ));
-                }
                 let var = self.vvar(r);
                 let v = self.load_u32(var);
-                let s = self.cu(stride);
+                let s = if let Some(base_word) = self.cfg.dynamic_stride_base
+                    && self.cfg.user_data_binding.is_some()
+                    && res.binding <= 64
+                {
+                    let dyn_s = self.user_data_word(base_word + res.binding)?;
+                    let z = self.cu(0);
+                    let is_nz = self.op2(171, Sc::Bool, dyn_s, z); // OpINotEqual
+                    let fallback = self.cu(stride);
+                    self.select(is_nz, dyn_s, fallback)
+                } else {
+                    if stride == 0 {
+                        return err(format!(
+                            "{name} : accès idxen sur un buffer de stride 0 (déclarez `Resource::Buffer {{ stride }}` ou `DescriptorTable::buffer_stride`)"
+                        ));
+                    }
+                    self.cu(stride)
+                };
                 let scaled = self.op2(OP_IMUL, Sc::U32, v, s);
                 addr = self.op2(OP_IADD, Sc::U32, addr, scaled);
             }
@@ -561,6 +640,17 @@ impl Tr<'_> {
             .trim_start_matches("load_")
             .trim_start_matches("store_");
         // nombre de composantes écrites/lues dans le VGPR
+        #[derive(Clone, Copy)]
+        enum PackedNum {
+            Unorm,
+            Snorm,
+            Uscaled,
+            Sscaled,
+            Uint,
+            Sint,
+            Float16,
+        }
+        let mut packed_fmt: Option<(Vec<(u32, u32)>, PackedNum)> = None;
         let (ncomp, mem_comps, small) = if kind.starts_with("format") {
             let nc = format_comps(kind).ok_or_else(|| TranslateError::Unsupported(name.into()))?;
             if is_t {
@@ -570,25 +660,56 @@ impl Tr<'_> {
                 } else {
                     fname
                 };
-                let mem = fname
+                let parts: Vec<&str> = fname
                     .strip_prefix("BUF_FMT_")
-                    .map(|f| {
-                        f.split('_')
-                            .take_while(|t| t.parse::<u32>().is_ok())
-                            .collect::<Vec<_>>()
-                    })
+                    .map(|f| f.split('_').collect())
                     .unwrap_or_default();
-                let all32 = !mem.is_empty()
-                    && mem.iter().all(|t| *t == "32")
-                    && !fname.contains("UNORM")
-                    && !fname.contains("SNORM")
-                    && !fname.contains("SCALED");
-                if !all32 {
+                let widths: Vec<u32> = parts
+                    .iter()
+                    .take_while(|t| t.parse::<u32>().is_ok())
+                    .filter_map(|t| t.parse::<u32>().ok())
+                    .collect();
+                let num_tag = parts.last().copied().unwrap_or("");
+                let all32 = !widths.is_empty()
+                    && widths.iter().all(|&b| b == 32)
+                    && matches!(num_tag, "UINT" | "SINT" | "FLOAT");
+                if all32 {
+                    (nc, widths.len(), None)
+                } else if is_load && !widths.is_empty() {
+                    let pnum = match num_tag {
+                        "UNORM" => Some(PackedNum::Unorm),
+                        "SNORM" => Some(PackedNum::Snorm),
+                        "USCALED" => Some(PackedNum::Uscaled),
+                        "SSCALED" => Some(PackedNum::Sscaled),
+                        "UINT" => Some(PackedNum::Uint),
+                        "SINT" => Some(PackedNum::Sint),
+                        "FLOAT" if widths.iter().all(|&b| b == 16) => Some(PackedNum::Float16),
+                        _ => None,
+                    };
+                    let total_bits: u32 = widths.iter().sum();
+                    if let Some(pn) = pnum
+                        && total_bits <= 64
+                        && widths.iter().all(|&b| (2..=16).contains(&b))
+                    {
+                        let mut fields = Vec::with_capacity(widths.len());
+                        let mut bit_off = 0u32;
+                        for b in widths {
+                            fields.push((bit_off, b));
+                            bit_off += b;
+                        }
+                        let n_ch = fields.len();
+                        packed_fmt = Some((fields, pn));
+                        (nc, n_ch, None)
+                    } else {
+                        return Err(TranslateError::Unsupported(format!(
+                            "{name} format {fname} (seuls les formats 32 bits par canal sont supportés)"
+                        )));
+                    }
+                } else {
                     return Err(TranslateError::Unsupported(format!(
                         "{name} format {fname} (seuls les formats 32 bits par canal sont supportés)"
                     )));
                 }
-                (nc, mem.len(), None)
             } else {
                 (nc, nc, None) // hypothèse : canaux 32 bits flottants
             }
@@ -668,6 +789,110 @@ impl Tr<'_> {
             });
         }
         // charge
+        if let Some((fields, pnum)) = packed_fmt {
+            const OP_CONVERT_STOF: u16 = 111;
+            const OP_CONVERT_UTOF: u16 = 112;
+            const OP_FMUL: u16 = 133;
+            const G_FCLAMP: u32 = 43;
+            return self.guarded(|t| {
+                let total_bits: u32 = fields.iter().map(|&(_, b)| b).sum();
+                let need_w1 = total_bits > 32;
+                let load_word = |t: &mut Self, word_off: u32| -> Val {
+                    let kc = t.cu(word_off);
+                    let idx = t.op2(OP_IADD, Sc::U32, widx, kc);
+                    let (idx, okc) = match limit {
+                        Some(l) => {
+                            let ok = t.dword_in_bounds(addr, word_off, l);
+                            let z = t.cu(0);
+                            (t.select(ok, idx, z), Some(ok))
+                        }
+                        None => (idx, None),
+                    };
+                    let ptr = t.buffer_word_ptr(set, binding, idx);
+                    let mut w = t.load_ptr_u32(ptr);
+                    if let Some(ok) = okc {
+                        let z = t.cu(0);
+                        w = t.select(ok, w, z);
+                    }
+                    w
+                };
+                let w0 = load_word(t, 0);
+                let w1 = if need_w1 { load_word(t, 1) } else { t.cu(0) };
+                // Décalage intra-dword en bits si l'adresse n'est pas alignée sur 4 octets.
+                let c3 = t.cu(3);
+                let c8 = t.cu(8);
+                let byte_in_dw = t.op2(OP_AND, Sc::U32, addr, c3);
+                let base_bit = t.op2(OP_IMUL, Sc::U32, byte_in_dw, c8);
+
+                for c in 0..ncomp {
+                    let v = if let Some(&(bit_off, bits)) = fields.get(c) {
+                        let word = if bit_off >= 32 { w1 } else { w0 };
+                        let local_off = t.cu(bit_off % 32);
+                        let off = if total_bits < 32 {
+                            t.op2(OP_IADD, Sc::U32, base_bit, local_off)
+                        } else {
+                            local_off
+                        };
+                        let wd = t.cu(bits);
+                        match pnum {
+                            PackedNum::Uint => {
+                                t.spv.val(OP_BFUEXT, Sc::U32, 1, &[word.id, off.id, wd.id])
+                            }
+                            PackedNum::Sint => {
+                                let wi = t.spv.bitcast(word, Sc::I32);
+                                let r = t.spv.val(OP_BFSEXT, Sc::I32, 1, &[wi.id, off.id, wd.id]);
+                                t.spv.bitcast(r, Sc::U32)
+                            }
+                            PackedNum::Unorm => {
+                                let raw =
+                                    t.spv.val(OP_BFUEXT, Sc::U32, 1, &[word.id, off.id, wd.id]);
+                                let f = t.spv.val(OP_CONVERT_UTOF, Sc::F32, 1, &[raw.id]);
+                                let scale = t.cf(1.0 / ((1u32 << bits) - 1) as f32);
+                                let res = t.op2(OP_FMUL, Sc::F32, f, scale);
+                                t.spv.bitcast(res, Sc::U32)
+                            }
+                            PackedNum::Snorm => {
+                                let wi = t.spv.bitcast(word, Sc::I32);
+                                let raw = t.spv.val(OP_BFSEXT, Sc::I32, 1, &[wi.id, off.id, wd.id]);
+                                let f = t.spv.val(OP_CONVERT_STOF, Sc::F32, 1, &[raw.id]);
+                                let scale = t.cf(1.0 / ((1u32 << (bits - 1)) - 1) as f32);
+                                let scaled = t.op2(OP_FMUL, Sc::F32, f, scale);
+                                let lo = t.cf(-1.0);
+                                let hi = t.cf(1.0);
+                                let clamped =
+                                    t.spv
+                                        .glsl_op(Sc::F32, 1, G_FCLAMP, &[scaled.id, lo.id, hi.id]);
+                                t.spv.bitcast(clamped, Sc::U32)
+                            }
+                            PackedNum::Uscaled => {
+                                let raw =
+                                    t.spv.val(OP_BFUEXT, Sc::U32, 1, &[word.id, off.id, wd.id]);
+                                let f = t.spv.val(OP_CONVERT_UTOF, Sc::F32, 1, &[raw.id]);
+                                t.spv.bitcast(f, Sc::U32)
+                            }
+                            PackedNum::Sscaled => {
+                                let wi = t.spv.bitcast(word, Sc::I32);
+                                let raw = t.spv.val(OP_BFSEXT, Sc::I32, 1, &[wi.id, off.id, wd.id]);
+                                let f = t.spv.val(OP_CONVERT_STOF, Sc::F32, 1, &[raw.id]);
+                                t.spv.bitcast(f, Sc::U32)
+                            }
+                            PackedNum::Float16 => {
+                                let raw =
+                                    t.spv.val(OP_BFUEXT, Sc::U32, 1, &[word.id, off.id, wd.id]);
+                                let f = t.half_of(raw, false);
+                                t.spv.bitcast(f, Sc::U32)
+                            }
+                        }
+                    } else if c == 3 {
+                        t.cu(1.0f32.to_bits())
+                    } else {
+                        t.cu(0)
+                    };
+                    t.write_v(d0 + c, v);
+                }
+                Ok(())
+            });
+        }
         self.guarded(|t| {
             for c in 0..ncomp {
                 let v = if c < mem_comps {

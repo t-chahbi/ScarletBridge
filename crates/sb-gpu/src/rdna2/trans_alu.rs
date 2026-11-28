@@ -89,7 +89,7 @@ impl Tr<'_> {
         match i.name {
             "s_nop" | "s_waitcnt" | "s_sleep" | "s_setprio" | "s_inst_prefetch" | "s_clause"
             | "s_icache_inv" | "s_denorm_mode" | "s_round_mode" | "s_ttracedata" | "s_code_end"
-            | "s_wakeup" => Ok(()),
+            | "s_wakeup" | "s_waitcnt_depctr" => Ok(()),
             "s_barrier" if self.cfg.stage == Stage::Compute => {
                 // OpControlBarrier Workgroup Workgroup AcquireRelease|WorkgroupMemory
                 let (scope, sem) = (self.spv.c_u32(2), self.spv.c_u32(0x108));
@@ -220,7 +220,9 @@ impl Tr<'_> {
                 .or_else(|| n.strip_suffix("_saveexec_b32"))
         }) {
             let is64 = name.ends_with("_b64");
-            if is64 != (self.wave == WaveSize::W64) {
+            // En wave32, LLVM émet parfois la variante _b64 (EXEC fait 64 bits
+            // architecturalement) : la moitié haute est sans effet sur les lanes.
+            if !is64 && self.wave == WaveSize::W64 {
                 return Err(TranslateError::Unsupported(format!(
                     "{name} dans une vague {:?}",
                     self.wave
@@ -253,6 +255,83 @@ impl Tr<'_> {
             } else {
                 self.scc_nonzero(nl);
             }
+            return Ok(());
+        }
+
+        // --- wrexec : sdst = exec = f(src0, src1) (ou f(src0, exec) si 1 opérande)
+        if let Some(base) = name.strip_prefix("s_").and_then(|n| {
+            n.strip_suffix("_wrexec_b64")
+                .or_else(|| n.strip_suffix("_wrexec_b32"))
+        }) {
+            let is64 = name.ends_with("_b64");
+            // En wave32, LLVM émet parfois la variante _b64 (EXEC fait 64 bits
+            // architecturalement) : la moitié haute est sans effet sur les lanes.
+            if !is64 && self.wave == WaveSize::W64 {
+                return Err(TranslateError::Unsupported(format!(
+                    "{name} dans une vague {:?}",
+                    self.wave
+                )));
+            }
+            let (al, ah) = if is64 {
+                self.src_pair(&srcs[0])?
+            } else {
+                (self.src_u32(&srcs[0])?, self.cu(0))
+            };
+            let (bl, bh) = if srcs.len() >= 2 {
+                if is64 {
+                    self.src_pair(&srcs[1])?
+                } else {
+                    (self.src_u32(&srcs[1])?, self.cu(0))
+                }
+            } else {
+                (
+                    self.sload(126),
+                    if is64 { self.sload(127) } else { self.cu(0) },
+                )
+            };
+            let (nl, nh) = (self.s_logic(base, al, bl), self.s_logic(base, ah, bh));
+            let (Some(nl), Some(nh)) = (nl, nh) else {
+                return unsupported(i);
+            };
+            if is64 {
+                self.write_s_pair(&dst, nl, nh)?;
+            } else {
+                self.write_s(&dst, nl)?;
+            }
+            let (a, b) = (self.svar(126), self.svar(127));
+            self.store_u32(a, nl);
+            if is64 {
+                self.store_u32(b, nh);
+                let any = self.op2(OP_OR, Sc::U32, nl, nh);
+                self.scc_nonzero(any);
+            } else {
+                self.scc_nonzero(nl);
+            }
+            return Ok(());
+        }
+
+        // --- s_bitreplicate_b64_b32 : D[2i+1] = D[2i] = src[i] (SCC inchangé)
+        if name == "s_bitreplicate_b64_b32" {
+            let a = self.src_u32(&srcs[0])?;
+            let c16 = self.cu(16);
+            let mask16 = self.cu(0xFFFF);
+            let lo_bits = self.op2(OP_AND, Sc::U32, a, mask16);
+            let hi_bits = self.op2(OP_SHR, Sc::U32, a, c16);
+            let lo = self.bit_spread16(lo_bits);
+            let hi = self.bit_spread16(hi_bits);
+            return self.write_s_pair(&dst, lo, hi);
+        }
+
+        // --- s_bfm_b64 : masque de (a+1) bits décalé de b (a, b dans [0,63])
+        if name == "s_bfm_b64" {
+            if srcs.len() < 2 {
+                return unsupported(i);
+            }
+            let (a, b) = (self.src_u32(&srcs[0])?, self.src_u32(&srcs[1])?);
+            let (lo, hi) = self.bfm64(a, b);
+            self.write_s_pair(&dst, lo, hi)?;
+            let any = self.op2(OP_OR, Sc::U32, lo, hi);
+            self.scc_nonzero(any);
             return Ok(());
         }
 
@@ -498,9 +577,46 @@ impl Tr<'_> {
             }
             _ => None,
         };
+        let new_const = match (name, dst.src) {
+            ("s_mov_b32", Src::Sgpr(d)) => match srcs.first().map(|o| o.src) {
+                Some(Src::InlineInt(v)) => Some((d, v as u32)),
+                Some(Src::Literal(v)) => Some((d, v)),
+                Some(Src::InlineFloat(f)) => Some((d, Src::inline_float_value(f).to_bits())),
+                Some(Src::Null) => Some((d, 0)),
+                Some(Src::Sgpr(s)) => self.sgpr_const.get(&s).copied().map(|v| (d, v)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let new_desc = match (name, dst.src) {
+            ("s_mov_b32", Src::Sgpr(d)) => match srcs.first().map(|o| o.src) {
+                Some(Src::Sgpr(s)) => self.desc_words.get(&s).copied().map(|dw| (d, dw)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let new_alias_fresh = new_alias.map(|(d, (orig, _))| {
+            let src_fresh = srcs
+                .first()
+                .and_then(|o| match o.src {
+                    Src::Sgpr(s) => self.sgpr_alias_fresh_user.get(&s).copied(),
+                    _ => None,
+                })
+                .unwrap_or_else(|| !self.last_writer.contains_key(&orig));
+            (d, src_fresh)
+        });
         self.write_s(&dst, r)?;
         if let Some((d, target)) = new_alias {
             self.sgpr_alias.insert(d, target);
+        }
+        if let Some((d, fresh)) = new_alias_fresh {
+            self.sgpr_alias_fresh_user.insert(d, fresh);
+        }
+        if let Some((d, val)) = new_const {
+            self.sgpr_const.insert(d, val);
+        }
+        if let Some((d, dw)) = new_desc {
+            self.desc_words.insert(d, dw);
         }
         Ok(())
     }
@@ -613,10 +729,83 @@ impl Tr<'_> {
             None
         };
         self.write_s(&dst, r)?;
+        if name == "s_movk_i32"
+            && let Src::Sgpr(d) = dst.src
+        {
+            self.sgpr_const.insert(d, sext);
+        }
         if let Some((d, target)) = addk_alias {
             self.sgpr_alias.insert(d, target);
         }
         Ok(())
+    }
+
+    /// Étale les 16 bits bas de `x` sur les bits pairs d'un dword (les bits
+    /// impairs valent 0) : `3 << (2*i)` pour chaque bit i de `x`.
+    fn bit_spread16(&mut self, x: Val) -> Val {
+        let step = |t: &mut Self, v: Val, shift: u32, mask: u32| {
+            let c = t.cu(shift);
+            let m = t.cu(mask);
+            let s = t.op2(OP_SHL, Sc::U32, v, c);
+            let o = t.op2(OP_OR, Sc::U32, v, s);
+            t.op2(OP_AND, Sc::U32, o, m)
+        };
+        let x = step(self, x, 8, 0x00FF_00FF);
+        let x = step(self, x, 4, 0x0F0F_0F0F);
+        let x = step(self, x, 2, 0x3333_3333);
+        step(self, x, 1, 0x5555_5555)
+    }
+
+    /// `s_bfm_b64` : `(1 << (a+1)) - 1` décalé de `b`, en 32 bits par moitié.
+    /// `a` et `b` sont réduits à 6 bits. Le cas `a = 63` donne un masque plein
+    /// (évite un décalage de 64, indéfini en SPIR-V).
+    fn bfm64(&mut self, a: Val, b: Val) -> (Val, Val) {
+        let c31 = self.cu(31);
+        let c32 = self.cu(32);
+        let c63 = self.cu(63);
+        let all = self.cu(u32::MAX);
+        let zero = self.cu(0);
+        let w = self.op2(OP_AND, Sc::U32, a, c63);
+        let sh = self.op2(OP_AND, Sc::U32, b, c63);
+
+        // moitié basse : bits [0, min(w,31)] à 1
+        let wl = {
+            let lt = self.op2(OP_ULT, Sc::Bool, w, c32);
+            self.select(lt, w, c31)
+        };
+        let shl = self.op2(OP_ISUB, Sc::U32, c31, wl);
+        let lo_mask = self.op2(OP_SHR, Sc::U32, all, shl);
+
+        // moitié haute : w >= 32 seulement, largeur w-31
+        let wh = self.op2(OP_ISUB, Sc::U32, c63, w);
+        let wh = {
+            let lt = self.op2(OP_ULT, Sc::Bool, wh, c32);
+            self.select(lt, wh, c31)
+        };
+        let hi_full = self.op2(OP_SHR, Sc::U32, all, wh);
+        let hi_mask = {
+            let ge = self.op2(OP_UGE, Sc::Bool, w, c32);
+            self.select(ge, hi_full, zero)
+        };
+
+        // décalage 64 bits par sh, composante par composante
+        let lt32 = self.op2(OP_ULT, Sc::Bool, sh, c32);
+        let s = self.op2(OP_AND, Sc::U32, sh, c31);
+        let lo_sh = self.op2(OP_SHL, Sc::U32, lo_mask, s);
+        let hi_sh = self.op2(OP_SHL, Sc::U32, hi_mask, s);
+        let inv = self.op2(OP_ISUB, Sc::U32, c32, s);
+        let inv = self.op2(OP_AND, Sc::U32, inv, c31);
+        let carry = self.op2(OP_SHR, Sc::U32, lo_mask, inv);
+        let carry = {
+            // sh % 32 == 0 : pas de report
+            let is0 = self.op2(OP_IEQ, Sc::Bool, s, zero);
+            self.select(is0, zero, carry)
+        };
+        let hi_lt32 = self.op2(OP_OR, Sc::U32, hi_sh, carry);
+        let hi_ge32 = self.op2(OP_SHL, Sc::U32, lo_mask, s);
+        let lo = self.select(lt32, lo_sh, zero);
+        let hi = self.select(lt32, hi_lt32, hi_ge32);
+        (lo, hi)
     }
 
     /// Opérations 64 bits scalaires de type masque/logique (composante par composante).
@@ -698,10 +887,58 @@ impl Tr<'_> {
         } else {
             None
         };
+        let mov64_const = if base == "s_mov"
+            && let Src::Sgpr(d) = dst.src
+        {
+            match srcs.first().map(|o| o.src) {
+                Some(Src::InlineInt(v)) => {
+                    let v64 = i64::from(v) as u64;
+                    Some((d, v64 as u32, (v64 >> 32) as u32))
+                }
+                Some(Src::Literal(v)) => Some((d, v, 0)),
+                Some(Src::InlineFloat(f)) => Some((d, Src::inline_float_value(f).to_bits(), 0)),
+                Some(Src::Null) => Some((d, 0, 0)),
+                Some(Src::Sgpr(s)) => {
+                    match (
+                        self.sgpr_const.get(&s).copied(),
+                        self.sgpr_const.get(&s.saturating_add(1)).copied(),
+                    ) {
+                        (Some(cl), Some(ch)) => Some((d, cl, ch)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mov64_desc = if base == "s_mov"
+            && let (Src::Sgpr(d), Some(Src::Sgpr(s))) = (dst.src, srcs.first().map(|o| o.src))
+        {
+            Some((
+                d,
+                self.desc_words.get(&s).copied(),
+                self.desc_words.get(&s.saturating_add(1)).copied(),
+            ))
+        } else {
+            None
+        };
         self.write_s_pair(dst, lo, hi)?;
         if let Some((d, orig_lo, orig_hi)) = mov64_alias {
             self.sgpr_alias.insert(d, orig_lo);
             self.sgpr_alias.insert(d.saturating_add(1), orig_hi);
+        }
+        if let Some((d, cl, ch)) = mov64_const {
+            self.sgpr_const.insert(d, cl);
+            self.sgpr_const.insert(d.saturating_add(1), ch);
+        }
+        if let Some((d, d0, d1)) = mov64_desc {
+            if let Some(w) = d0 {
+                self.desc_words.insert(d, w);
+            }
+            if let Some(w) = d1 {
+                self.desc_words.insert(d.saturating_add(1), w);
+            }
         }
         Ok(())
     }
@@ -749,6 +986,62 @@ impl Tr<'_> {
             return unsupported(i);
         }
         (0..n).map(|k| self.src_u32(&s[k])).collect()
+    }
+
+    /// `v_permlane16_b32` / `v_permlanex16_b32` : chaque lane lit le VGPR d'une
+    /// autre lane de son groupe de 16. Les sélecteurs (4 bits par lane) sont dans
+    /// les deux sources scalaires : lanes 0..7 dans `src1`, 8..15 dans `src2`.
+    /// `cross` inverse le bit 4 (lecture dans l'autre rangée de 16 de la vague).
+    fn permlane(&mut self, i: &Instruction, cross: bool) -> TResult<()> {
+        let name = i.base_name();
+        let srcs = i.srcs();
+        if srcs.len() < 3 {
+            return unsupported(i);
+        }
+        let dst = *i
+            .dst()
+            .ok_or_else(|| TranslateError::Unsupported(name.into()))?;
+        let value = self.src_u32(&srcs[0])?;
+        let sel_lo = self.src_u32(&srcs[1])?;
+        let sel_hi = self.src_u32(&srcs[2])?;
+
+        let lane = self.lane_id();
+        let c7 = self.cu(7);
+        let c8 = self.cu(8);
+        let c15 = self.cu(15);
+        let c16 = self.cu(16);
+        let idx = self.op2(OP_AND, Sc::U32, lane, c15);
+        // mot de sélecteurs : nibbles 0..7 = src1, 8..15 = src2
+        let hi_half = self.op2(OP_UGE, Sc::Bool, idx, c8);
+        let word = self.select(hi_half, sel_hi, sel_lo);
+        let nib = self.op2(OP_AND, Sc::U32, idx, c7);
+        let two = self.cu(2);
+        let sh = self.op2(OP_SHL, Sc::U32, nib, two);
+        let pick = self.op2(OP_SHR, Sc::U32, word, sh);
+        let pick = self.op2(OP_AND, Sc::U32, pick, c15);
+
+        // base du groupe : bits 4 (et 5 en wave64), bit 4 inversé pour x16
+        let bit4 = self.op2(OP_AND, Sc::U32, lane, c16);
+        let row = if self.wave == WaveSize::W64 {
+            let c32 = self.cu(32);
+            self.op2(OP_AND, Sc::U32, lane, c32)
+        } else {
+            self.cu(0)
+        };
+        let group = if cross {
+            let flipped = self.op2(OP_XOR, Sc::U32, bit4, c16);
+            self.op2(OP_OR, Sc::U32, flipped, row)
+        } else {
+            self.op2(OP_OR, Sc::U32, bit4, row)
+        };
+        let src_lane = self.op2(OP_OR, Sc::U32, group, pick);
+
+        self.spv.caps.insert(65); // GroupNonUniformShuffle
+        let scope = self.cu(3); // Subgroup
+        let r = self
+            .spv
+            .val(345, Sc::U32, 1, &[scope.id, value.id, src_lane.id]);
+        self.write_dst(&dst, r)
     }
 
     fn ibin(&mut self, i: &Instruction, op: u16) -> TResult<()> {
@@ -842,6 +1135,30 @@ impl Tr<'_> {
                     t.write_s(&d, r)
                 })
             }
+            // --- échange de deux VGPR (actif seulement sous EXEC)
+            "v_swap_b32" => {
+                let d = *i
+                    .dst()
+                    .ok_or_else(|| TranslateError::Unsupported(name.into()))?;
+                let Src::Vgpr(sreg) = i.srcs()[0].src else {
+                    return unsupported(i);
+                };
+                let old_dst = self.src_u32(&d)?;
+                let svar = self.vvar(usize::from(sreg));
+                let old_src = self.load_u32(svar);
+                self.write_v(usize::from(sreg), old_dst);
+                if let Src::Vgpr(dreg) = d.src
+                    && dreg != sreg
+                {
+                    self.write_v(usize::from(dreg), old_src);
+                }
+                Ok(())
+            }
+            // --- permutation de lanes dans chaque groupe de 16 (RDNA)
+            "v_permlane16_b32" => self.permlane(i, false),
+            "v_permlanex16_b32" => self.permlane(i, true),
+            // --- f16 empaqueté (VOP2) : D = S0*S1 + D
+            "v_pk_fmac_f16" => self.pk_fmac_vop2(i),
             // --- flottants 32 bits
             "v_add_f32" => self.fbin(i, OP_FADD),
             "v_sub_f32" => self.fbin(i, OP_FSUB),

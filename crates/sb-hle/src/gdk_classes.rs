@@ -275,17 +275,37 @@ pub fn query(clsid: *const Guid, iid: *const Guid, out: *mut *mut c_void) -> HRe
         // SAFETY: `iid` non-nul.
         unsafe { core::ptr::read_unaligned(iid) }
     };
+    let obj = (def.create)();
+    if obj.is_null() {
+        return E_POINTER;
+    }
     if wanted != IID_IUNKNOWN && wanted != def.clsid && !def.extra_iids.contains(&wanted) {
+        // Délègue à `QueryInterface` de l'objet (permet les interfaces tear-off comme
+        // `IXUserGamertagImpl` sur `XUserImpl`).
+        // SAFETY: `obj` débute par un `ComHeader` dont la vtable a `QueryInterface` en slot 0.
+        let qi_hr = unsafe {
+            let vtbl = (*obj).vtbl as *const usize;
+            let qi: extern "win64" fn(*mut ComHeader, *const Guid, *mut *mut c_void) -> HResult =
+                core::mem::transmute(*vtbl);
+            qi(obj, &wanted, out)
+        };
+        if qi_hr == 0 {
+            // SAFETY: `out` contient un pointeur COM valide renvoyé par `QueryInterface`.
+            let ptr = unsafe { *out } as usize;
+            live_objects().lock().insert(ptr, def.name);
+            sb_debug!(
+                CHANNEL,
+                "QueryApiImpl({}, interface={wanted}) -> {ptr:#x} (via QueryInterface)",
+                def.name
+            );
+            return 0;
+        }
         sb_warn!(
             CHANNEL,
             "QueryApiImpl({}, interface={wanted}) -> interface non fournie (E_NOINTERFACE)",
             def.name
         );
         return E_NOINTERFACE;
-    }
-    let obj = (def.create)();
-    if obj.is_null() {
-        return E_POINTER;
     }
     // SAFETY: `obj` vient de `create()` : objet commençant par un `ComHeader`.
     unsafe { (*obj).add_ref() };

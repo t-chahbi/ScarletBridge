@@ -817,7 +817,12 @@ extern "win64" fn user_register_change(
             return E_INVALIDARG;
         }
         // L'utilisateur ne change jamais : le jeton existe, le callback n'est jamais appelé.
-        write_out(token, new_token());
+        let t = new_token();
+        write_out(token, t);
+        sb_info!(
+            CHANNEL,
+            "XUserRegisterForChangeEvent(callback={callback:#x}) -> token {t}"
+        );
         S_OK
     })
 }

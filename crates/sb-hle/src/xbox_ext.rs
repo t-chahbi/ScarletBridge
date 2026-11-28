@@ -424,7 +424,7 @@ const XG_INVALID_OFFSET: u64 = u64::MAX;
 /// Description d'une ressource XG (déduite : même disposition que `D3D12_RESOURCE_DESC`).
 pub type XgResourceDesc = D3D12ResourceDesc;
 
-/// Disposition d'un niveau de mip (déduite).
+/// Disposition d'un niveau de mip (`XG_MIPLEVEL_LAYOUT` console, 112 octets = `0x70`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct XgMipLevelLayout {
@@ -439,9 +439,10 @@ pub struct XgMipLevelLayout {
     pub padded_depth_or_array_slices: u32,
     pub swizzle_mode: u32,
     pub _reserved: u32,
+    pub _tail_pad: [u64; 7],
 }
 
-/// Disposition d'un plan (déduite ; un seul plan pour les formats non planaires).
+/// Disposition d'un plan (`XG_PLANE_LAYOUT` console ; en-tête 32 octets + 15 mips × `0x70`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct XgPlaneLayout {
@@ -453,7 +454,7 @@ pub struct XgPlaneLayout {
     pub mip_layout: [XgMipLevelLayout; XG_MAX_MIPS],
 }
 
-/// `XG_RESOURCE_LAYOUT` (déduite, simplifiée à un plan).
+/// `XG_RESOURCE_LAYOUT` console (`0x6c8` = 1736 octets ; `plane[0].mip_layout[0]` à `+0x38`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct XgResourceLayout {
@@ -461,18 +462,17 @@ pub struct XgResourceLayout {
     pub base_alignment_bytes: u64,
     pub mip_levels: u32,
     pub plane_count: u32,
-    pub dimension: u32,
-    pub _pad: u32,
     pub plane: [XgPlaneLayout; 1],
 }
 
 const _: () = {
-    assert!(size_of::<XgMipLevelLayout>() == 56);
+    assert!(size_of::<XgMipLevelLayout>() == 0x70);
     assert!(offset_of!(XgMipLevelLayout, pitch_bytes) == 28);
-    assert!(size_of::<XgPlaneLayout>() == 32 + 56 * XG_MAX_MIPS);
+    assert!(size_of::<XgPlaneLayout>() == 32 + 0x70 * XG_MAX_MIPS);
     assert!(offset_of!(XgPlaneLayout, mip_layout) == 32);
-    assert!(size_of::<XgResourceLayout>() == 32 + size_of::<XgPlaneLayout>());
-    assert!(offset_of!(XgResourceLayout, plane) == 32);
+    assert!(offset_of!(XgResourceLayout, plane) == 24);
+    assert!(offset_of!(XgResourceLayout, plane) + offset_of!(XgPlaneLayout, mip_layout) == 0x38);
+    assert!(size_of::<XgResourceLayout>() == 0x6c8);
 };
 
 /// Géométrie calculée d'un mip.
@@ -608,7 +608,6 @@ impl TextureLayout {
         out.base_alignment_bytes = XG_BASE_ALIGNMENT;
         out.mip_levels = self.mips.len() as u32;
         out.plane_count = 1;
-        out.dimension = self.desc.dimension;
         let plane = &mut out.plane[0];
         plane.bytes_per_element = self.bpe as u32;
         plane.size_bytes = self.total;
@@ -631,6 +630,7 @@ impl TextureLayout {
                 },
                 swizzle_mode: XG_SWIZZLE_MODE_LINEAR,
                 _reserved: 0,
+                _tail_pad: [0; 7],
             };
         }
     }
@@ -857,9 +857,10 @@ extern "win64" fn xg_copy_from_subresource(
 }
 
 const fn build_xg_vtbl() -> XgComputerVtbl {
+    // Sur Xbox Series X (`xg_xs.dll`), `XGTextureAddressComputer` n'hérite pas de `IUnknown` :
+    // slot 0 = `AddRef`, slot 1 = `Release`, slot 2 = `GetResourceLayout`, etc.
     XgComputerVtbl {
         slots: [
-            vslot(xg_qi as *const c_void),
             vslot(com_add_ref as *const c_void),
             vslot(com_release as *const c_void),
             vslot(xg_get_resource_layout as *const c_void),
@@ -870,6 +871,7 @@ const fn build_xg_vtbl() -> XgComputerVtbl {
             vslot(xg_get_texel_coordinate as *const c_void),
             vslot(xg_copy_into_subresource as *const c_void),
             vslot(xg_copy_from_subresource as *const c_void),
+            vslot(xg_qi as *const c_void),
         ],
     }
 }
@@ -1053,6 +1055,95 @@ pub struct DStorageQueueInfo {
     pub _pad: u32,
 }
 
+/// `DSTORAGE_QUEUE_DESC` console Xbox Series X (`dstorage_xs.h`, 24 octets — sans champ `Device`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageQueueDescX {
+    pub source_type: u64,
+    pub capacity: u16,
+    pub priority: i8,
+    pub _pad: [u8; 5],
+    pub name: usize,
+}
+
+/// `DSTORAGE_QUEUE_DESC1` console Xbox Series X (`dstorage_xs.h`, 32 octets — `CreateQueue1`).
+/// `options` : bit 0 = `AutoSubmitDisabled` (`DSTORAGE_QUEUE_OPTIONS`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageQueueDescX1 {
+    pub source_type: u64,
+    pub capacity: u16,
+    pub priority: i8,
+    pub _pad: [u8; 5],
+    pub name: usize,
+    pub options: u64,
+}
+
+/// `DSTORAGE_QUEUE_INFO` console Xbox Series X (`dstorage_xs.h`, 32 octets — `IDStorageQueueX::Query`).
+/// `empty_slot_count` est à l'offset +24 (et non +32 comme sur PC).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageQueueInfoX {
+    pub desc: DStorageQueueDescX,
+    pub empty_slot_count: u16,
+    pub request_count_until_auto_submit: u16,
+    pub _pad: u32,
+}
+
+/// `DSTORAGE_QUEUE_INFO1` console Xbox Series X (`dstorage_xs.h`, 40 octets — `IDStorageQueueX2::Query1`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageQueueInfoX1 {
+    pub desc: DStorageQueueDescX1,
+    pub empty_slot_count: u16,
+    pub request_count_until_auto_submit: u16,
+    pub _pad: u32,
+}
+
+/// `DSTORAGE_PRIORITY_STATS` console Xbox Series X (`dstorage_xs.h`, 48 octets).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStoragePriorityStats {
+    pub current_queue_count: u32,
+    pub max_queue_count: u32,
+    pub cumulative_queue_count: u32,
+    pub total_status_count: u32,
+    pub total_fence_count: u32,
+    pub pending_request_count: u32,
+    pub total_request_count: u32,
+    pub _pad: u32,
+    pub total_request_source_byte_count: u64,
+    pub total_request_destination_byte_count: u64,
+}
+
+/// `DSTORAGE_STATS` console Xbox Series X (`dstorage_xs.h`, 256 octets — `IDStorageFactoryX1::GetStats`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageStats {
+    pub low_priority_stats: DStoragePriorityStats,
+    pub normal_priority_stats: DStoragePriorityStats,
+    pub high_priority_stats: DStoragePriorityStats,
+    pub realtime_priority_stats: DStoragePriorityStats,
+    pub current_open_virtual_disk_count: u8,
+    pub max_open_virtual_disk_count: u8,
+    pub _pad: [u8; 2],
+    pub cumulative_open_virtual_disk_count: u32,
+    pub pending_storage_request_count: u32,
+    pub total_storage_request_count: u32,
+    pub storage_retries: u32,
+    pub storage_errors: u32,
+    pub pending_decompression_request_count: u32,
+    pub total_decompression_request_count: u32,
+    pub decompression_errors: u32,
+    pub staging_buffer_stall_count: u32,
+    pub current_open_file_count: u32,
+    pub max_open_file_count: u32,
+    pub cumulative_open_file_count: u32,
+    pub current_title_memory_usage_bytes: u32,
+    pub max_title_memory_usage_bytes: u32,
+    pub error_count: u32,
+}
+
 /// `DSTORAGE_COMPRESSION_FORMAT_NONE`.
 pub const DSTORAGE_COMPRESSION_FORMAT_NONE: u8 = 0;
 /// `DSTORAGE_COMPRESSION_FORMAT_GDEFLATE`.
@@ -1194,11 +1285,68 @@ impl Default for DStorageErrorRecord {
     }
 }
 
+/// Variante console Xbox (`dstorage_xs.h`) de `DSTORAGE_ERROR_PARAMETERS_REQUEST` (656 octets :
+/// embarque `DStorageRequestX` de 72 octets au lieu de 104 sur PC).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DStorageErrorParametersRequestX {
+    pub filename: [u16; 260],
+    pub request_name: [u8; 64],
+    pub request: DStorageRequestX,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DStorageErrorFirstFailureX {
+    pub hresult: HResult,
+    pub command_type: i32,
+    pub request: DStorageErrorParametersRequestX,
+}
+
+/// `DSTORAGE_ERROR_RECORD` console Xbox (`dstorage_xs.h`, 672 octets).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DStorageErrorRecordX {
+    pub failure_count: u32,
+    pub _pad: u32,
+    pub first_failure: DStorageErrorFirstFailureX,
+}
+
+impl Default for DStorageErrorRecordX {
+    fn default() -> Self {
+        Self {
+            failure_count: 0,
+            _pad: 0,
+            first_failure: DStorageErrorFirstFailureX {
+                hresult: S_OK,
+                command_type: -1,
+                request: DStorageErrorParametersRequestX {
+                    filename: [0; 260],
+                    request_name: [0; 64],
+                    request: DStorageRequestX::default(),
+                },
+            },
+        }
+    }
+}
+
 const _: () = {
     assert!(size_of::<DStorageQueueDesc>() == 32);
     assert!(offset_of!(DStorageQueueDesc, name) == 16);
     assert!(size_of::<DStorageQueueInfo>() == 40);
     assert!(offset_of!(DStorageQueueInfo, empty_slot_count) == 32);
+    assert!(size_of::<DStorageQueueDescX>() == 24);
+    assert!(offset_of!(DStorageQueueDescX, name) == 16);
+    assert!(size_of::<DStorageQueueDescX1>() == 32);
+    assert!(offset_of!(DStorageQueueDescX1, options) == 24);
+    assert!(size_of::<DStorageQueueInfoX>() == 32);
+    assert!(offset_of!(DStorageQueueInfoX, empty_slot_count) == 24);
+    assert!(offset_of!(DStorageQueueInfoX, request_count_until_auto_submit) == 26);
+    assert!(size_of::<DStorageQueueInfoX1>() == 40);
+    assert!(offset_of!(DStorageQueueInfoX1, empty_slot_count) == 32);
+    assert!(offset_of!(DStorageQueueInfoX1, request_count_until_auto_submit) == 34);
+    assert!(size_of::<DStoragePriorityStats>() == 48);
+    assert!(size_of::<DStorageStats>() == 256);
     assert!(size_of::<DStorageRequest>() == 104);
     assert!(offset_of!(DStorageRequest, source) == 16);
     assert!(offset_of!(DStorageRequest, destination) == 40);
@@ -1217,6 +1365,10 @@ const _: () = {
     assert!(size_of::<DStorageErrorFirstFailure>() == 696);
     assert!(size_of::<DStorageErrorRecord>() == 704);
     assert!(offset_of!(DStorageErrorRecord, first_failure) == 8);
+    assert!(size_of::<DStorageErrorParametersRequestX>() == 656);
+    assert!(size_of::<DStorageErrorFirstFailureX>() == 664);
+    assert!(size_of::<DStorageErrorRecordX>() == 672);
+    assert!(offset_of!(DStorageErrorRecordX, first_failure) == 8);
 };
 
 // --- IDStorageFile ---
@@ -1231,6 +1383,7 @@ struct DsFileObject {
     header: ComHeader,
     file: Mutex<Option<Arc<File>>>,
     guest_path: String,
+    host_path: PathBuf,
 }
 
 fn ds_file_from_ptr<'a>(p: usize) -> Option<&'a DsFileObject> {
@@ -1323,6 +1476,32 @@ extern "win64" fn ds_file_get_info(
     )
 }
 
+/// `HANDLE IDStorageFileX::GetHandle()` (slot 4 console `dstorage_xs.h`) : retourne un handle
+/// Win32 `GENERIC_READ | FILE_SHARE_READ` utilisable par `GetFileSizeEx`, `GetFileInformationByHandle`
+/// ou `ReadFile`, et fermable par `CloseHandle`.
+extern "win64" fn ds_file_x_get_handle(this: *mut DsFileObject) -> usize {
+    ffi_guard!(DS_CHANNEL, "IDStorageFileX::GetHandle", usize::MAX, {
+        let Some(f) = ds_file_from_ptr(this as usize) else {
+            return usize::MAX;
+        };
+        let Some(file) = f.file.lock().clone() else {
+            return usize::MAX;
+        };
+        let handle = crate::file_io::register_file_handle(file, f.host_path.clone());
+        {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 32 {
+                sb_debug!(
+                    DS_CHANNEL,
+                    "IDStorageFileX::GetHandle('{}') -> {handle:#x}",
+                    f.guest_path
+                );
+            }
+        }
+        handle
+    })
+}
+
 static DS_FILE_VTBL: DsFileVtbl = DsFileVtbl {
     slots: [
         vslot(ds_file_qi as *const c_void),
@@ -1347,8 +1526,8 @@ macro_rules! ds_file_x_extra_slots {
     };
 }
 
-/// Vtable du fichier console : slots 0..5 = `IDStorageFile` (IUnknown, `Close`,
-/// `GetFileInformation`, supposés en tête de l'interface console), puis slots de réserve 5..29.
+/// Vtable du fichier console (`dstorage_xs.h`) : IUnknown (0..3), `Close` (3), `GetHandle` (4),
+/// puis slots de réserve 5..29.
 static DS_FILE_X_VTBL: DsFileXVtbl = {
     let extra = ds_file_x_extra_slots!(
         5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28
@@ -1357,7 +1536,7 @@ static DS_FILE_X_VTBL: DsFileXVtbl = {
     slots[1] = vslot(com_add_ref as *const c_void);
     slots[2] = vslot(com_release as *const c_void);
     slots[3] = vslot(ds_file_close as *const c_void);
-    slots[4] = vslot(ds_file_get_info as *const c_void);
+    slots[4] = vslot(ds_file_x_get_handle as *const c_void);
     let mut j = 0;
     while j < DS_FILE_X_EXTRA_SLOTS {
         slots[5 + j] = extra[j];
@@ -1403,15 +1582,23 @@ extern "win64" fn ds_status_qi(
         this,
         riid,
         ppv,
-        &[IID_IDSTORAGE_STATUS_ARRAY],
+        &[IID_IDSTORAGE_STATUS_ARRAY, IID_IDSTORAGE_STATUS_ARRAY_X],
     )
 }
 
 /// `bool IsComplete(UINT32 index)`.
 extern "win64" fn ds_status_is_complete(this: *mut DsStatusArrayObject, index: u32) -> u32 {
-    ds_status_from_ptr(this as usize)
+    let v = ds_status_from_ptr(this as usize)
         .and_then(|s| s.entries.lock().get(index as usize).map(|e| u32::from(e.0)))
-        .unwrap_or(0)
+        .unwrap_or(0);
+    {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n < 20 || n.is_multiple_of(500) {
+            sb_debug!(DS_CHANNEL, "IsComplete(index={index}) -> {v}");
+        }
+    }
+    v
 }
 
 /// `HRESULT GetHResult(UINT32 index)` : `E_PENDING` tant que l'entrée n'est pas terminée.
@@ -1451,15 +1638,19 @@ enum DsCommand {
 struct DsQueueState {
     pending: Vec<DsCommand>,
     submitted: VecDeque<DsCommand>,
+    in_flight: bool,
     shutdown: bool,
 }
 
 struct DsQueueShared {
     desc: DStorageQueueDesc,
+    /// Options console `DSTORAGE_QUEUE_OPTIONS` (bit 0 = `AutoSubmitDisabled`).
+    options: u64,
     is_console: bool,
     state: Mutex<DsQueueState>,
     cv: Condvar,
     error: Mutex<DStorageErrorRecord>,
+    error_x: Mutex<DStorageErrorRecordX>,
     error_event: usize,
     closed: AtomicBool,
 }
@@ -1482,7 +1673,9 @@ fn ds_queue<'a>(this: *mut DsQueueObject) -> Option<&'a DsQueueObject> {
     }
     // SAFETY: lecture du pointeur de vtable pour authentifier l'objet.
     let vtbl = unsafe { (*this.cast::<ComHeader>()).vtbl };
-    if vtbl != (&raw const DS_QUEUE_VTBL).cast::<c_void>() {
+    if vtbl != (&raw const DS_QUEUE_VTBL).cast::<c_void>()
+        && vtbl != (&raw const DS_QUEUE_X_VTBL).cast::<c_void>()
+    {
         return None;
     }
     // SAFETY: vtable reconnue → `DsQueueObject` vivant.
@@ -1490,26 +1683,95 @@ fn ds_queue<'a>(this: *mut DsQueueObject) -> Option<&'a DsQueueObject> {
 }
 
 impl DsQueueShared {
+    fn auto_submit_disabled(&self) -> bool {
+        (self.options & 1) != 0
+    }
+
+    /// Calcule `(empty_slot_count, request_count_until_auto_submit)` selon la spec GDK/DirectStorage :
+    /// - 1 slot réservé pour distinguer file vide / file pleine (`empty = capacity - 1` à vide) ;
+    /// - toutes les commandes occupant l'anneau (`pending + submitted + in_flight`) sont déduites ;
+    /// - auto-submit déclenché au franchissement de la moitié de la capacité (`capacity / 2`),
+    ///   sauf si `DSTORAGE_QUEUE_OPTIONS::AutoSubmitDisabled` (bit 0) est actif.
+    fn queue_counts(&self) -> (u16, u16, usize, usize, bool) {
+        let st = self.state.lock();
+        let cap = usize::from(self.desc.capacity);
+        let usable = cap.saturating_sub(1);
+        let pending = st.pending.len();
+        let submitted = st.submitted.len();
+        let in_flight = st.in_flight;
+        let occupied = pending + submitted + usize::from(in_flight);
+        let empty = usable.saturating_sub(occupied) as u16;
+        let half = (cap / 2).max(1);
+        let until_auto = if self.auto_submit_disabled() {
+            0
+        } else {
+            half.saturating_sub(pending) as u16
+        };
+        (empty, until_auto, pending, submitted, in_flight)
+    }
+
     fn record_failure(
         &self,
         hr: HResult,
         command_type: i32,
         req: Option<(&DStorageRequest, &str)>,
     ) {
-        let mut rec = self.error.lock();
-        rec.failure_count = rec.failure_count.saturating_add(1);
-        if rec.failure_count == 1 {
-            rec.first_failure.hresult = hr;
-            rec.first_failure.command_type = command_type;
-            if let Some((r, name)) = req {
-                rec.first_failure.request.request = *r;
+        {
+            let mut rec = self.error.lock();
+            rec.failure_count = rec.failure_count.saturating_add(1);
+            if rec.failure_count == 1 {
+                rec.first_failure.hresult = hr;
+                rec.first_failure.command_type = command_type;
+                if let Some((r, name)) = req {
+                    rec.first_failure.request.request = *r;
+                    let n = name.as_bytes();
+                    let len = n.len().min(63);
+                    rec.first_failure.request.request_name[..len].copy_from_slice(&n[..len]);
+                    if r.source_type() == DSTORAGE_REQUEST_SOURCE_FILE
+                        && let Some(f) = ds_file_from_ptr(r.source[0] as usize)
+                    {
+                        for (dst, c) in rec
+                            .first_failure
+                            .request
+                            .filename
+                            .iter_mut()
+                            .take(259)
+                            .zip(f.guest_path.encode_utf16())
+                        {
+                            *dst = c;
+                        }
+                    }
+                }
+            }
+        }
+        if self.is_console {
+            let mut rec_x = self.error_x.lock();
+            rec_x.failure_count = rec_x.failure_count.saturating_add(1);
+            if rec_x.failure_count == 1 {
+                rec_x.first_failure.hresult = hr;
+                rec_x.first_failure.command_type = command_type;
+            }
+        }
+        crate::sync::SetEvent(self.error_event);
+        sb_warn!(DS_CHANNEL, "requête DirectStorage en échec : {hr:#010x}");
+    }
+
+    fn record_failure_x(&self, hr: HResult, command_type: i32, req: (&DStorageRequestX, &str)) {
+        {
+            let mut rec_x = self.error_x.lock();
+            rec_x.failure_count = rec_x.failure_count.saturating_add(1);
+            if rec_x.failure_count == 1 {
+                rec_x.first_failure.hresult = hr;
+                rec_x.first_failure.command_type = command_type;
+                let (r, name) = req;
+                rec_x.first_failure.request.request = *r;
                 let n = name.as_bytes();
                 let len = n.len().min(63);
-                rec.first_failure.request.request_name[..len].copy_from_slice(&n[..len]);
+                rec_x.first_failure.request.request_name[..len].copy_from_slice(&n[..len]);
                 if r.source_type() == DSTORAGE_REQUEST_SOURCE_FILE
-                    && let Some(f) = ds_file_from_ptr(r.source[0] as usize)
+                    && let Some(f) = ds_file_from_ptr(r.source_or_file)
                 {
-                    for (dst, c) in rec
+                    for (dst, c) in rec_x
                         .first_failure
                         .request
                         .filename
@@ -1521,9 +1783,20 @@ impl DsQueueShared {
                     }
                 }
             }
-            crate::sync::SetEvent(self.error_event);
         }
-        sb_warn!(DS_CHANNEL, "requête DirectStorage en échec : {hr:#010x}");
+        {
+            let mut rec = self.error.lock();
+            rec.failure_count = rec.failure_count.saturating_add(1);
+            if rec.failure_count == 1 {
+                rec.first_failure.hresult = hr;
+                rec.first_failure.command_type = command_type;
+            }
+        }
+        crate::sync::SetEvent(self.error_event);
+        sb_warn!(
+            DS_CHANNEL,
+            "requête DirectStorage console en échec : {hr:#010x}"
+        );
     }
 
     fn enqueue(&self, cmd: DsCommand) {
@@ -1533,8 +1806,9 @@ impl DsQueueShared {
         }
         let mut st = self.state.lock();
         st.pending.push(cmd);
-        if st.pending.len() >= usize::from(self.desc.capacity) {
-            // File pleine : soumission automatique (comportement DirectStorage).
+        let auto_threshold = (usize::from(self.desc.capacity) / 2).max(1);
+        if !self.auto_submit_disabled() && st.pending.len() >= auto_threshold {
+            // Moitié de la capacité atteinte : soumission automatique (spec DirectStorage).
             let batch = std::mem::take(&mut st.pending);
             st.submitted.extend(batch);
             self.cv.notify_all();
@@ -1812,9 +2086,16 @@ impl DsQueueShared {
                     return E_DSTORAGE_INVALID_DESTINATION_SIZE;
                 }
                 let take = (data.len() - pos).min(PAGE_SIZE.saturating_sub(off));
-                // SAFETY: page physique mappée.
-                unsafe {
-                    ptr::copy_nonoverlapping(data.as_ptr().add(pos), (base + off) as *mut u8, take);
+                let slice = &data[pos..pos + take];
+                match crate::gdk_xs::xmem_write_physical_page(base, off, slice) {
+                    Some(true) => {}
+                    Some(false) => return E_DSTORAGE_INVALID_DESTINATION_SIZE,
+                    None => {
+                        // SAFETY: repli VA brute (tests unitaires) si `base` n'est pas un PFN XMem.
+                        unsafe {
+                            ptr::copy_nonoverlapping(slice.as_ptr(), (base + off) as *mut u8, take);
+                        }
+                    }
                 }
                 pos += take;
                 off = 0;
@@ -1838,6 +2119,7 @@ impl DsQueueShared {
                 let mut st = self.state.lock();
                 loop {
                     if let Some(c) = st.submitted.pop_front() {
+                        st.in_flight = true;
                         break c;
                     }
                     if st.shutdown {
@@ -1859,7 +2141,7 @@ impl DsQueueShared {
                 DsCommand::RequestX { req, name } => {
                     let hr = self.execute_request_x(&req);
                     if hr != S_OK {
-                        self.record_failure(hr, 0, None);
+                        self.record_failure_x(hr, 0, (&req, &name));
                         if !name.is_empty() {
                             sb_warn!(DS_CHANNEL, "requête console '{name}' échouée : {hr:#010x}");
                         }
@@ -1886,6 +2168,7 @@ impl DsQueueShared {
                     crate::sync::SetEvent(h);
                 }
             }
+            self.state.lock().in_flight = false;
         }
     }
 }
@@ -1972,14 +2255,29 @@ extern "win64" fn ds_queue_enqueue_request_inner(
                     .to_string_lossy()
                     .into_owned()
             };
-            // Trace throttlé des soumissions : permet de voir si le titre enfile (sans soumettre)
-            // des lectures d'un autre `.rpf` (types) avant un crash aval.
+            // Trace throttlé des soumissions + première soumission pour chaque fichier distinct
+            // (permet de confirmer immédiatement le démarrage de lecture de `data.rpf`, etc.).
             {
                 static N: AtomicU64 = AtomicU64::new(0);
+                static SEEN_FILES: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+                    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
                 let n = N.fetch_add(1, Ordering::Relaxed);
-                if n < 40 || n.is_multiple_of(200) {
-                    let f = ds_file_from_ptr(r.source_or_file);
-                    let path = f.map(|f| f.guest_path.as_str()).unwrap_or("?");
+                let f = ds_file_from_ptr(r.source_or_file);
+                let path = f.map(|f| f.guest_path.as_str()).unwrap_or("?");
+                let first_for_file = {
+                    let mut seen = SEEN_FILES.lock();
+                    seen.len() < 64 && seen.insert(path.to_string())
+                };
+                if first_for_file {
+                    sb_info!(
+                        DS_CHANNEL,
+                        "enqueueX premier accès file={path} (#{n}, off={:#x}, src_sz={}, dst_sz={}, opts={:#x})",
+                        r.file_offset,
+                        r.source_size,
+                        r.destination_size,
+                        r.options
+                    );
+                } else if n < 40 || n.is_multiple_of(200) {
                     sb_debug!(
                         DS_CHANNEL,
                         "enqueueX #{n} file={path} off={:#x} src_sz={}",
@@ -2032,6 +2330,12 @@ extern "win64" fn ds_queue_enqueue_status(
 ) {
     ffi_guard!(DS_CHANNEL, "IDStorageQueue::EnqueueStatus", (), {
         let Some(q) = ds_queue(this) else { return };
+        {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                sb_debug!(DS_CHANNEL, "EnqueueStatus(index={index})");
+            }
+        }
         let Some(s) = ds_status_from_ptr(array as usize) else {
             q.shared.record_failure(E_INVALIDARG, 1, None);
             return;
@@ -2073,8 +2377,15 @@ extern "win64" fn ds_queue_submit(this: *mut DsQueueObject) {
         let Some(q) = ds_queue(this) else { return };
         let mut st = q.shared.state.lock();
         let batch = std::mem::take(&mut st.pending);
+        let count = batch.len();
         st.submitted.extend(batch);
         q.shared.cv.notify_all();
+        {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                sb_debug!(DS_CHANNEL, "Submit({count} commandes)");
+            }
+        }
     })
 }
 
@@ -2129,8 +2440,30 @@ extern "win64" fn ds_queue_retrieve_error_record(
         if out.is_null() {
             return;
         }
-        let rec = *q.shared.error.lock();
-        // SAFETY: `out` non-nul (704 octets côté appelant).
+        // Spec DirectStorage : `RetrieveErrorRecord` retourne l'enregistrement puis le réinitialise
+        // (`FailureCount = 0`, `CommandType = NONE`) et réarme l'événement d'erreur.
+        let rec = std::mem::take(&mut *q.shared.error.lock());
+        *q.shared.error_x.lock() = DStorageErrorRecordX::default();
+        crate::sync::ResetEvent(q.shared.error_event);
+        // SAFETY: `out` non-nul (704 octets côté appelant PC).
+        unsafe { ptr::write_unaligned(out, rec) };
+    })
+}
+
+/// `IDStorageQueueX::RetrieveErrorRecord` (slot 10 console `dstorage_xs.h`, 672 octets).
+extern "win64" fn ds_queue_x_retrieve_error_record(
+    this: *mut DsQueueObject,
+    out: *mut DStorageErrorRecordX,
+) {
+    ffi_guard!(DS_CHANNEL, "IDStorageQueueX::RetrieveErrorRecord", (), {
+        let Some(q) = ds_queue(this) else { return };
+        if out.is_null() {
+            return;
+        }
+        let rec = std::mem::take(&mut *q.shared.error_x.lock());
+        *q.shared.error.lock() = DStorageErrorRecord::default();
+        crate::sync::ResetEvent(q.shared.error_event);
+        // SAFETY: `out` non-nul (672 octets côté appelant Xbox).
         unsafe { ptr::write_unaligned(out, rec) };
     })
 }
@@ -2141,15 +2474,98 @@ extern "win64" fn ds_queue_query(this: *mut DsQueueObject, out: *mut DStorageQue
         if out.is_null() {
             return;
         }
-        let pending = q.shared.state.lock().pending.len();
-        let free = usize::from(q.shared.desc.capacity).saturating_sub(pending) as u16;
+        let (free, until_auto, pending, submitted, in_flight) = q.shared.queue_counts();
+        {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                sb_debug!(
+                    DS_CHANNEL,
+                    "Query(free_slots={free}, until_auto={until_auto}, pending={pending}, submitted={submitted}, in_flight={in_flight}, cap={})",
+                    q.shared.desc.capacity
+                );
+            }
+        }
         let info = DStorageQueueInfo {
             desc: q.shared.desc,
             empty_slot_count: free,
-            request_count_until_auto_submit: free,
+            request_count_until_auto_submit: until_auto,
             _pad: 0,
         };
-        // SAFETY: `out` vérifié non-nul.
+        // SAFETY: `out` vérifié non-nul (40 octets PC).
+        unsafe { ptr::write_unaligned(out, info) };
+    })
+}
+
+/// `IDStorageQueueX::Query(DSTORAGE_QUEUE_INFO*)` (slot 11 console `dstorage_xs.h`, 32 octets :
+/// `Desc` 24 octets sans `Device`, `EmptySlotCount` à +24, `RequestCountUntilAutoSubmit` à +26).
+extern "win64" fn ds_queue_x_query(this: *mut DsQueueObject, out: *mut DStorageQueueInfoX) {
+    ffi_guard!(DS_CHANNEL, "IDStorageQueueX::Query", (), {
+        let Some(q) = ds_queue(this) else { return };
+        if out.is_null() {
+            return;
+        }
+        let (free, until_auto, pending, submitted, in_flight) = q.shared.queue_counts();
+        {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                sb_debug!(
+                    DS_CHANNEL,
+                    "QueryX(free_slots={free}, until_auto={until_auto}, pending={pending}, submitted={submitted}, in_flight={in_flight}, cap={})",
+                    q.shared.desc.capacity
+                );
+            }
+        }
+        let info = DStorageQueueInfoX {
+            desc: DStorageQueueDescX {
+                source_type: q.shared.desc.source_type,
+                capacity: q.shared.desc.capacity,
+                priority: q.shared.desc.priority,
+                _pad: [0; 5],
+                name: q.shared.desc.name,
+            },
+            empty_slot_count: free,
+            request_count_until_auto_submit: until_auto,
+            _pad: 0,
+        };
+        // SAFETY: `out` vérifié non-nul (32 octets console `DSTORAGE_QUEUE_INFO`).
+        unsafe { ptr::write_unaligned(out, info) };
+    })
+}
+
+/// `IDStorageQueueX2::Query1(DSTORAGE_QUEUE_INFO1*)` (slot 13 console `dstorage_xs.h`, 40 octets :
+/// `Desc` 32 octets incluant `Options` à +24, `EmptySlotCount` à +32, `RequestCountUntilAutoSubmit` à +34).
+extern "win64" fn ds_queue_x_query1(this: *mut DsQueueObject, out: *mut DStorageQueueInfoX1) {
+    ffi_guard!(DS_CHANNEL, "IDStorageQueueX2::Query1", (), {
+        let Some(q) = ds_queue(this) else { return };
+        if out.is_null() {
+            return;
+        }
+        let (free, until_auto, pending, submitted, in_flight) = q.shared.queue_counts();
+        {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                sb_debug!(
+                    DS_CHANNEL,
+                    "Query1X(free_slots={free}, until_auto={until_auto}, pending={pending}, submitted={submitted}, in_flight={in_flight}, cap={}, opts={:#x})",
+                    q.shared.desc.capacity,
+                    q.shared.options
+                );
+            }
+        }
+        let info = DStorageQueueInfoX1 {
+            desc: DStorageQueueDescX1 {
+                source_type: q.shared.desc.source_type,
+                capacity: q.shared.desc.capacity,
+                priority: q.shared.desc.priority,
+                _pad: [0; 5],
+                name: q.shared.desc.name,
+                options: q.shared.options,
+            },
+            empty_slot_count: free,
+            request_count_until_auto_submit: until_auto,
+            _pad: 0,
+        };
+        // SAFETY: `out` vérifié non-nul (40 octets console `DSTORAGE_QUEUE_INFO1`).
         unsafe { ptr::write_unaligned(out, info) };
     })
 }
@@ -2157,6 +2573,12 @@ extern "win64" fn ds_queue_query(this: *mut DsQueueObject, out: *mut DStorageQue
 extern "win64" fn ds_queue_enqueue_set_event(this: *mut DsQueueObject, handle: usize) {
     ffi_guard!(DS_CHANNEL, "IDStorageQueue1::EnqueueSetEvent", (), {
         let Some(q) = ds_queue(this) else { return };
+        {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                sb_debug!(DS_CHANNEL, "EnqueueSetEvent(handle={handle:#x})");
+            }
+        }
         q.shared.enqueue(DsCommand::SetEvent(handle));
     })
 }
@@ -2188,6 +2610,30 @@ static DS_QUEUE_VTBL: DsQueueVtbl = DsQueueVtbl {
         vslot(ds_queue_query as *const c_void),
         vslot(ds_queue_enqueue_set_event as *const c_void),
         vslot(ds_queue_get_compression_support as *const c_void),
+    ],
+};
+
+/// Vtable console `IDStorageQueueX` / `IDStorageQueueX1` / `IDStorageQueueX2` (`dstorage_xs.h`) :
+/// - slot 10 : `RetrieveErrorRecord(DSTORAGE_ERROR_RECORD*)` (672 octets, `DStorageRequestX`)
+/// - slot 11 : `Query(DSTORAGE_QUEUE_INFO*)` (32 octets, `EmptySlotCount` à +24)
+/// - slot 12 : `EnqueueSetEvent(HANDLE)` (`IDStorageQueueX1`)
+/// - slot 13 : `Query1(DSTORAGE_QUEUE_INFO1*)` (`IDStorageQueueX2`, 40 octets, `EmptySlotCount` à +32)
+static DS_QUEUE_X_VTBL: DsQueueVtbl = DsQueueVtbl {
+    slots: [
+        vslot(ds_queue_qi as *const c_void),
+        vslot(com_add_ref as *const c_void),
+        vslot(com_release as *const c_void),
+        vslot(ds_queue_enqueue_request as *const c_void),
+        vslot(ds_queue_enqueue_status as *const c_void),
+        vslot(ds_queue_enqueue_signal as *const c_void),
+        vslot(ds_queue_submit as *const c_void),
+        vslot(ds_queue_cancel as *const c_void),
+        vslot(ds_queue_close as *const c_void),
+        vslot(ds_queue_get_error_event as *const c_void),
+        vslot(ds_queue_x_retrieve_error_record as *const c_void),
+        vslot(ds_queue_x_query as *const c_void),
+        vslot(ds_queue_enqueue_set_event as *const c_void),
+        vslot(ds_queue_x_query1 as *const c_void),
     ],
 };
 
@@ -2285,14 +2731,21 @@ fn validate_queue_desc(d: &DStorageQueueDesc) -> HResult {
 }
 
 /// Crée une file d'attente DirectStorage et l'écrit dans `out` (code commun à `CreateQueue` et
-/// `CreateQueueX`).
-fn spawn_dstorage_queue(out: *mut *mut c_void, d: DStorageQueueDesc, is_console: bool) -> HResult {
+/// `CreateQueue1`).
+fn spawn_dstorage_queue(
+    out: *mut *mut c_void,
+    d: DStorageQueueDesc,
+    options: u64,
+    is_console: bool,
+) -> HResult {
     let shared = Arc::new(DsQueueShared {
         desc: d,
+        options,
         is_console,
         state: Mutex::new(DsQueueState::default()),
         cv: Condvar::new(),
         error: Mutex::new(DStorageErrorRecord::default()),
+        error_x: Mutex::new(DStorageErrorRecordX::default()),
         error_event: crate::sync::create_event_handle(true, false),
         closed: AtomicBool::new(false),
     });
@@ -2304,18 +2757,24 @@ fn spawn_dstorage_queue(out: *mut *mut c_void, d: DStorageQueueDesc, is_console:
         Ok(h) => h,
         Err(_) => return hr(0x8007_000E), // E_OUTOFMEMORY
     };
+    let vtbl: *const c_void = if is_console {
+        (&raw const DS_QUEUE_X_VTBL).cast()
+    } else {
+        (&raw const DS_QUEUE_VTBL).cast()
+    };
     let q = Box::new(DsQueueObject {
-        header: ComHeader::new((&raw const DS_QUEUE_VTBL).cast()),
+        header: ComHeader::new(vtbl),
         shared,
         worker: Mutex::new(Some(worker)),
     });
     write_out(out, Box::into_raw(q).cast());
-    sb_debug!(
+    sb_info!(
         DS_CHANNEL,
-        "CreateQueue(source={}, capacity={}, priority={}, console={}) -> S_OK",
+        "CreateQueue(source={}, capacity={}, priority={}, options={:#x}, console={}) -> S_OK",
         d.source_type,
         d.capacity,
         d.priority,
+        options,
         is_console
     );
     S_OK
@@ -2335,7 +2794,7 @@ extern "win64" fn ds_factory_create_queue(
         if out.is_null() {
             return E_POINTER;
         }
-        // SAFETY: `desc` non-nul (32 octets).
+        // SAFETY: `desc` non-nul (32 octets PC).
         let d = unsafe { ptr::read_unaligned(desc) };
         let valid = validate_queue_desc(&d);
         if valid != S_OK {
@@ -2354,24 +2813,21 @@ extern "win64" fn ds_factory_create_queue(
         }
         // SAFETY: `riid` validé non-nul par `riid_matches`.
         let is_console = unsafe { ptr::read_unaligned(riid) } == IID_IDSTORAGE_QUEUE_X;
-        spawn_dstorage_queue(out, d, is_console)
+        spawn_dstorage_queue(out, d, 0, is_console)
     })
 }
 
-/// Slot 10 de la fabrique console : `CreateQueueX`, variante console de `CreateQueue`.
-///
-/// Signature déduite d'un appel réel : `(this, const DSTORAGE_QUEUE_DESC*, REFIID, void** ppv)`.
-/// Le `riid` (IID file d'attente console, non public) est accepté tel quel. Le résultat est la
-/// file d'attente écrite dans `*ppv` (déréférencée ensuite par le titre via son propre wrapper).
-extern "win64" fn ds_factory_create_queue_x(
+/// Slot 3 de `IDStorageFactoryX` (`dstorage_xs.h`) : `CreateQueue(const DSTORAGE_QUEUE_DESC*, ...)`
+/// où `DSTORAGE_QUEUE_DESC` console fait **24 octets** (sans champ `Device`).
+extern "win64" fn ds_factory_x_create_queue(
     this: *mut DsFactoryObject,
-    desc: *const DStorageQueueDesc,
+    desc: *const DStorageQueueDescX,
     _riid: *const Guid,
     out: *mut *mut c_void,
 ) -> HResult {
     ffi_guard!(
         DS_CHANNEL,
-        "IDStorageFactoryX::CreateQueueX",
+        "IDStorageFactoryX::CreateQueue",
         E_UNEXPECTED,
         {
             write_out(out, ptr::null_mut());
@@ -2381,13 +2837,61 @@ extern "win64" fn ds_factory_create_queue_x(
             if out.is_null() {
                 return E_POINTER;
             }
-            // SAFETY: `desc` non-nul (32 octets, layout console `DStorageQueueDesc`).
-            let d = unsafe { ptr::read_unaligned(desc) };
+            // SAFETY: `desc` non-nul (24 octets console `DSTORAGE_QUEUE_DESC`).
+            let dx = unsafe { ptr::read_unaligned(desc) };
+            let d = DStorageQueueDesc {
+                source_type: dx.source_type,
+                capacity: dx.capacity,
+                priority: dx.priority,
+                _pad: [0; 5],
+                name: dx.name,
+                device: 0,
+            };
             let valid = validate_queue_desc(&d);
             if valid != S_OK {
                 return valid;
             }
-            spawn_dstorage_queue(out, d, true)
+            spawn_dstorage_queue(out, d, 0, true)
+        }
+    )
+}
+
+/// Slot 10 de `IDStorageFactoryX2` (`dstorage_xs.h`) : `CreateQueue1(const DSTORAGE_QUEUE_DESC1*,
+/// REFIID, void** ppv)` où `DSTORAGE_QUEUE_DESC1` fait 32 octets avec `DSTORAGE_QUEUE_OPTIONS`
+/// à l'offset +24 (bit 0 = `AutoSubmitDisabled`).
+extern "win64" fn ds_factory_create_queue_x(
+    this: *mut DsFactoryObject,
+    desc: *const DStorageQueueDescX1,
+    _riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    ffi_guard!(
+        DS_CHANNEL,
+        "IDStorageFactoryX2::CreateQueue1",
+        E_UNEXPECTED,
+        {
+            write_out(out, ptr::null_mut());
+            if ds_factory(this).is_none() || desc.is_null() {
+                return E_INVALIDARG;
+            }
+            if out.is_null() {
+                return E_POINTER;
+            }
+            // SAFETY: `desc` non-nul (32 octets console `DSTORAGE_QUEUE_DESC1`).
+            let dx = unsafe { ptr::read_unaligned(desc) };
+            let d = DStorageQueueDesc {
+                source_type: dx.source_type,
+                capacity: dx.capacity,
+                priority: dx.priority,
+                _pad: [0; 5],
+                name: dx.name,
+                device: 0,
+            };
+            let valid = validate_queue_desc(&d);
+            if valid != S_OK {
+                return valid;
+            }
+            spawn_dstorage_queue(out, d, dx.options, true)
         }
     )
 }
@@ -2505,13 +3009,14 @@ extern "win64" fn ds_factory_open_file_inner(
             header: ComHeader::new(vtbl),
             file: Mutex::new(Some(Arc::new(file))),
             guest_path: guest.clone(),
+            host_path: host,
         });
         write_out(out, Box::into_raw(obj).cast());
         sb_info!(
             DS_CHANNEL,
             "OpenFile('{guest}') -> S_OK ({})",
             if console_file {
-                "IDStorageFileX : slots 0..5 = IDStorageFile, au-delà E_NOTIMPL journalisé"
+                "IDStorageFileX : Close(3), GetHandle(4)"
             } else {
                 "IDStorageFile"
             }
@@ -2620,32 +3125,36 @@ extern "win64" fn ds_x_unknown_slot<const KIND: u8, const N: usize>(
     S_OK
 }
 
-/// Slot 8 de la fabrique console : premier slot au-delà de `IDStorageFactory`.
-///
-/// **Signature déduite d'un appel réel** (aucune doc publique) : `(this, u32 taille, const void*
-/// config, u32 taille_config)` avec `taille` = 0x2000000 (32 MiB, la taille de zone de transit par
-/// défaut) et `taille_config` = 0x140. On l'interprète comme « configurer la fabrique » : la taille
-/// devient celle de la zone de transit, le bloc de configuration n'est pas lu (son contenu est
-/// inconnu et rien ne l'exige pour lire des fichiers via le VFS).
-extern "win64" fn ds_x_configure(
+/// Slot 6 de `IDStorageFactoryX` (`dstorage_xs.h`) : `HRESULT SetCpuAffinity(UINT64 affinity)`.
+extern "win64" fn ds_factory_x_set_cpu_affinity(
     this: *mut DsFactoryObject,
-    size: u32,
-    config: *const c_void,
-    config_size: u32,
+    affinity: u64,
 ) -> HResult {
-    ffi_guard!(DS_CHANNEL, "IDStorageFactoryX::slot8", E_UNEXPECTED, {
-        let Some(f) = ds_factory(this) else {
-            return E_INVALIDARG;
-        };
-        if size == 0 {
-            return E_DSTORAGE_INVALID_STAGING_BUFFER_SIZE;
+    ffi_guard!(
+        DS_CHANNEL,
+        "IDStorageFactoryX::SetCpuAffinity",
+        E_UNEXPECTED,
+        {
+            if ds_factory(this).is_none() {
+                return E_INVALIDARG;
+            }
+            sb_debug!(
+                DS_CHANNEL,
+                "IDStorageFactoryX::SetCpuAffinity({affinity:#x}) -> S_OK"
+            );
+            S_OK
         }
-        *f.staging_buffer_size.lock() = size;
-        sb_info!(
-            DS_CHANNEL,
-            "IDStorageFactoryX::slot8(taille={size:#x}, config={config:p}, taille_config={config_size:#x}) -> S_OK (signature déduite : zone de transit mise à jour, config ignorée)"
-        );
-        S_OK
+    )
+}
+
+/// Slot 9 de `IDStorageFactoryX1` (`dstorage_xs.h`) : `void GetStats(DSTORAGE_STATS* stats)`.
+extern "win64" fn ds_factory_x_get_stats(this: *mut DsFactoryObject, out: *mut DStorageStats) {
+    ffi_guard!(DS_CHANNEL, "IDStorageFactoryX1::GetStats", (), {
+        if ds_factory(this).is_none() || out.is_null() {
+            return;
+        }
+        // SAFETY: `out` vérifié non-nul (256 octets `DSTORAGE_STATS`).
+        unsafe { ptr::write_unaligned(out, DStorageStats::default()) };
     })
 }
 
@@ -2655,8 +3164,17 @@ macro_rules! ds_x_extra_slots {
     };
 }
 
-/// Vtable de la fabrique console : les 8 slots publics (IUnknown + `IDStorageFactory`, supposés
-/// en tête de l'interface console) puis des slots de réserve numérotés 8..32.
+/// Vtable de la fabrique console (`IDStorageFactoryX` / `X1` / `X2`, `dstorage_xs.h`) :
+/// - 0..3 : `IUnknown`
+/// - 3    : `CreateQueue(const DSTORAGE_QUEUE_DESC*, REFIID, void**)` (24 octets)
+/// - 4    : `OpenFile(const WCHAR*, REFIID, void**)`
+/// - 5    : `CreateStatusArray(UINT32, PCSTR, REFIID, void**)`
+/// - 6    : `SetCpuAffinity(UINT64) -> HRESULT`
+/// - 7    : `SetDebugFlags(UINT32) -> void`
+/// - 8    : `SetStagingBufferSize(UINT32) -> HRESULT`
+/// - 9    : `GetStats(DSTORAGE_STATS*) -> void` (`IDStorageFactoryX1`)
+/// - 10   : `CreateQueue1(const DSTORAGE_QUEUE_DESC1*, REFIID, void**)` (`IDStorageFactoryX2`, 32 octets)
+/// - 11..32 : slots de réserve journalisés
 static DS_FACTORY_X_VTBL: DsFactoryXVtbl = {
     let extra = ds_x_extra_slots!(
         8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
@@ -2666,11 +3184,11 @@ static DS_FACTORY_X_VTBL: DsFactoryXVtbl = {
         vslot(ds_factory_qi as *const c_void),
         vslot(com_add_ref as *const c_void),
         vslot(com_release as *const c_void),
-        vslot(ds_factory_create_queue as *const c_void),
+        vslot(ds_factory_x_create_queue as *const c_void),
         vslot(ds_factory_open_file as *const c_void),
         vslot(ds_factory_create_status_array as *const c_void),
+        vslot(ds_factory_x_set_cpu_affinity as *const c_void),
         vslot(ds_factory_set_debug_flags as *const c_void),
-        vslot(ds_factory_set_staging_buffer_size as *const c_void),
     ];
     let mut slots = [vslot(ds_factory_qi as *const c_void); 8 + DS_X_EXTRA_SLOTS];
     let mut i = 0;
@@ -2683,7 +3201,8 @@ static DS_FACTORY_X_VTBL: DsFactoryXVtbl = {
         slots[8 + j] = extra[j];
         j += 1;
     }
-    slots[8] = vslot(ds_x_configure as *const c_void);
+    slots[8] = vslot(ds_factory_set_staging_buffer_size as *const c_void);
+    slots[9] = vslot(ds_factory_x_get_stats as *const c_void);
     slots[10] = vslot(ds_factory_create_queue_x as *const c_void);
     DsFactoryXVtbl { slots }
 };
@@ -2978,8 +3497,8 @@ mod tests {
         false
     }
 
-    /// L'interface de fichier console est servie par `OpenFile` : les 5 premiers slots sont ceux
-    /// d'`IDStorageFile` et le reste échoue proprement ; l'objet reste valide comme source de requête.
+    /// L'interface de fichier console (`IDStorageFileX`, `dstorage_xs.h`) est servie par `OpenFile` :
+    /// slot 3 = `Close`, slot 4 = `HANDLE GetHandle()` retournant un handle Win32 valide.
     #[test]
     fn dstorage_console_file_interface_is_served() {
         let (vfs, _base) = temp_vfs();
@@ -2999,15 +3518,16 @@ mod tests {
         // SAFETY: objet fraîchement créé, vtable statique de 29 slots.
         unsafe {
             let vtbl = *(file as *const *const usize);
-            // Slot 4 : GetFileInformation (IDStorageFile) — taille du fichier de test.
-            let get_info: extern "win64" fn(
-                *mut c_void,
-                *mut crate::file_io::ByHandleFileInformation,
-            ) -> HResult = core::mem::transmute(*vtbl.add(4));
+            // Slot 4 : HANDLE IDStorageFileX::GetHandle() — utilisable via GetFileInformationByHandle.
+            let get_handle: extern "win64" fn(*mut c_void) -> usize =
+                core::mem::transmute(*vtbl.add(4));
+            let h = get_handle(file);
+            assert_ne!(h, 0);
+            assert_ne!(h, usize::MAX);
             let mut info = crate::file_io::ByHandleFileInformation::default();
-            assert_eq!(get_info(file, &mut info), S_OK);
+            assert_ne!(crate::file_io::GetFileInformationByHandle(h, &mut info), 0);
             assert_eq!(info.file_size_low, 4096);
-            assert_eq!(info.file_attributes, 0x20);
+            assert!(crate::file_io::close_io_handle(h));
             // Slot 5 : première méthode non publique → S_OK par tolérance journalisé.
             let slot5: extern "win64" fn(*mut c_void, usize, usize, usize) -> HResult =
                 core::mem::transmute(*vtbl.add(5));
@@ -3107,7 +3627,12 @@ mod tests {
         ds_queue_enqueue_signal(q, (&raw mut fence).cast(), 7);
         let mut qinfo = DStorageQueueInfo::default();
         ds_queue_query(q, &mut qinfo);
-        assert_eq!(qinfo.empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY - 3);
+        // 1 slot réservé (spec DirectStorage : `capacity - 1` à vide) moins 3 entrées en attente.
+        assert_eq!(qinfo.empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY - 1 - 3);
+        assert_eq!(
+            qinfo.request_count_until_auto_submit,
+            DSTORAGE_MIN_QUEUE_CAPACITY / 2 - 3
+        );
         assert_eq!(ds_status_is_complete(st, 0), 0);
         assert_eq!(ds_status_get_hresult(st, 0), E_PENDING);
         ds_queue_submit(q);
@@ -3158,7 +3683,12 @@ mod tests {
         ds_queue_close(q);
         ds_queue_enqueue_request(q, &req);
         ds_queue_retrieve_error_record(q, &mut rec);
-        assert_eq!(rec.failure_count, 3);
+        // L'appel précédent à RetrieveErrorRecord a réinitialisé le compteur ; 2 échecs depuis.
+        assert_eq!(rec.failure_count, 2);
+        // Un second appel sans nouvelle erreur renvoie 0 / DSTORAGE_COMMAND_TYPE_NONE (-1).
+        ds_queue_retrieve_error_record(q, &mut rec);
+        assert_eq!(rec.failure_count, 0);
+        assert_eq!(rec.first_failure.command_type, -1);
 
         let _ = std::fs::remove_dir_all(base);
     }
@@ -3172,20 +3702,30 @@ mod tests {
         let mut fx: *mut c_void = ptr::null_mut();
         assert_eq!(DStorageGetFactory(&IID_IDSTORAGE_FACTORY_X, &mut fx), S_OK);
         assert!(!fx.is_null());
-        // SAFETY: objet fraîchement créé, vtable statique de 32 slots.
+        // SAFETY: objet fraîchement créé, vtable statique de 32 slots (`IDStorageFactoryX2`).
         unsafe {
             let vtbl = *(fx as *const *const usize);
+            // Slot 6 : SetCpuAffinity(UINT64) -> S_OK.
+            let set_aff: extern "win64" fn(*mut c_void, u64) -> HResult =
+                core::mem::transmute(*vtbl.add(6));
+            assert_eq!(set_aff(fx, 0xFF), S_OK);
+            // Slot 7 : SetDebugFlags(UINT32) -> void.
+            let set_dbg: extern "win64" fn(*mut c_void, u32) = core::mem::transmute(*vtbl.add(7));
+            set_dbg(fx, 1);
+            // Slot 8 : SetStagingBufferSize(UINT32) -> S_OK ; taille nulle refusée.
+            let slot8: extern "win64" fn(*mut c_void, u32) -> HResult =
+                core::mem::transmute(*vtbl.add(8));
+            assert_eq!(slot8(fx, 0x200_0000), S_OK);
+            assert_eq!(slot8(fx, 0), E_DSTORAGE_INVALID_STAGING_BUFFER_SIZE);
+            // Slot 9 : IDStorageFactoryX1::GetStats(DSTORAGE_STATS*) -> zéro propre (256 octets).
+            let get_stats: extern "win64" fn(*mut c_void, *mut DStorageStats) =
+                core::mem::transmute(*vtbl.add(9));
+            let mut stats = [0xAAu8; size_of::<DStorageStats>()];
+            get_stats(fx, stats.as_mut_ptr().cast());
+            assert!(stats.iter().all(|&b| b == 0));
             let slot20: extern "win64" fn(*mut c_void, usize, usize, usize) -> HResult =
                 core::mem::transmute(*vtbl.add(20));
             assert_eq!(slot20(fx, 0, 0, 0), S_OK);
-            // Slot 8 : configuration (signature déduite) → S_OK ; taille nulle refusée.
-            let slot8: extern "win64" fn(*mut c_void, u32, *const c_void, u32) -> HResult =
-                core::mem::transmute(*vtbl.add(8));
-            assert_eq!(slot8(fx, 0x200_0000, ptr::null(), 0x140), S_OK);
-            assert_eq!(
-                slot8(fx, 0, ptr::null(), 0x140),
-                E_DSTORAGE_INVALID_STAGING_BUFFER_SIZE
-            );
         }
         assert!(f.is_null());
         assert_eq!(DStorageGetFactory(&IID_IDSTORAGE_FACTORY, &mut f), S_OK);
@@ -3384,10 +3924,11 @@ mod tests {
             S_OK
         );
 
-        let desc = DStorageQueueDesc {
+        let desc = DStorageQueueDescX1 {
             source_type: DSTORAGE_REQUEST_SOURCE_FILE,
             capacity: DSTORAGE_MIN_QUEUE_CAPACITY,
             priority: 0,
+            options: 1, // AutoSubmitDisabled = 1
             ..Default::default()
         };
         let mut q_ptr: *mut c_void = ptr::null_mut();
@@ -3396,6 +3937,37 @@ mod tests {
             S_OK
         );
         let queue = q_ptr.cast::<DsQueueObject>();
+
+        // Vérifie l'ABI console de IDStorageQueueX::Query (slot 11, 32 octets, EmptySlotCount à +24)
+        // et IDStorageQueueX2::Query1 (slot 13, 40 octets, EmptySlotCount à +32) avec canari anti-débordement.
+        // SAFETY: `queue` vient d'être créé avec `DS_QUEUE_X_VTBL`.
+        unsafe {
+            let vtbl = *(q_ptr as *const *const usize);
+            let query_x: extern "win64" fn(*mut c_void, *mut DStorageQueueInfoX) =
+                core::mem::transmute(*vtbl.add(11));
+            #[repr(C)]
+            struct GuardedInfoX {
+                info: DStorageQueueInfoX,
+                canary: [u8; 8],
+            }
+            let mut gx = GuardedInfoX {
+                info: DStorageQueueInfoX::default(),
+                canary: [0xA5; 8],
+            };
+            query_x(q_ptr, &mut gx.info);
+            assert_eq!(gx.canary, [0xA5; 8], "QueryX ne doit écrire que 32 octets");
+            assert_eq!(gx.info.desc.capacity, DSTORAGE_MIN_QUEUE_CAPACITY);
+            assert_eq!(gx.info.empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY - 1);
+            assert_eq!(gx.info.request_count_until_auto_submit, 0);
+
+            let query1_x: extern "win64" fn(*mut c_void, *mut DStorageQueueInfoX1) =
+                core::mem::transmute(*vtbl.add(13));
+            let mut info1 = DStorageQueueInfoX1::default();
+            query1_x(q_ptr, &mut info1);
+            assert_eq!(info1.desc.options, 1);
+            assert_eq!(info1.empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY - 1);
+            assert_eq!(info1.request_count_until_auto_submit, 0);
+        }
 
         let mut st_ptr: *mut c_void = ptr::null_mut();
         assert_eq!(
@@ -3406,6 +3978,12 @@ mod tests {
                 &IID_IDSTORAGE_STATUS_ARRAY_X,
                 &mut st_ptr
             ),
+            S_OK
+        );
+        // QI sur IDStorageStatusArrayX doit réussir.
+        let mut st_qi: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            ds_status_qi(st_ptr.cast(), &IID_IDSTORAGE_STATUS_ARRAY_X, &mut st_qi),
             S_OK
         );
         let status = st_ptr.cast::<DsStatusArrayObject>();
@@ -3425,11 +4003,55 @@ mod tests {
         ds_queue_enqueue_status(queue, st_ptr, 0);
         let ev = crate::sync::create_event_handle(true, false);
         ds_queue_enqueue_set_event(queue, ev);
+        // 3 entrées en attente avant Submit → EmptySlotCount = capacity - 1 - 3.
+        let mut info_mid = DStorageQueueInfoX::default();
+        ds_queue_x_query(queue, &mut info_mid);
+        assert_eq!(info_mid.empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY - 4);
         ds_queue_submit(queue);
         assert_eq!(crate::sync::WaitForSingleObject(ev, 2000), 0);
         assert_eq!(ds_status_is_complete(status, 0), 1);
         assert_eq!(ds_status_get_hresult(status, 0), S_OK);
         assert_eq!(dst.as_slice(), expected);
+        // Une fois la file drainée, EmptySlotCount revient à capacity - 1.
+        assert!(wait_for(|| {
+            let mut qi = DStorageQueueInfoX::default();
+            ds_queue_x_query(queue, &mut qi);
+            qi.empty_slot_count == DSTORAGE_MIN_QUEUE_CAPACITY - 1
+        }));
+
+        // Vérifie IDStorageQueueX::RetrieveErrorRecord (slot 10, 672 octets + canari).
+        let bad_req = DStorageRequestX {
+            file_offset: 999_999,
+            ..req_x
+        };
+        ds_queue_enqueue_request(queue, (&raw const bad_req).cast());
+        ds_queue_enqueue_status(queue, st_ptr, 1);
+        ds_queue_submit(queue);
+        assert!(wait_for(|| ds_status_is_complete(status, 1) == 1));
+        assert_eq!(ds_status_get_hresult(status, 1), E_DSTORAGE_END_OF_FILE);
+        // SAFETY: `queue` possède `DS_QUEUE_X_VTBL`.
+        unsafe {
+            let vtbl = *(q_ptr as *const *const usize);
+            let retrieve_x: extern "win64" fn(*mut c_void, *mut DStorageErrorRecordX) =
+                core::mem::transmute(*vtbl.add(10));
+            #[repr(C)]
+            struct GuardedErrX {
+                rec: DStorageErrorRecordX,
+                canary: [u8; 32],
+            }
+            let mut ge = GuardedErrX {
+                rec: DStorageErrorRecordX::default(),
+                canary: [0x5A; 32],
+            };
+            retrieve_x(q_ptr, &mut ge.rec);
+            assert_eq!(
+                ge.canary, [0x5A; 32],
+                "RetrieveErrorRecordX ne doit écrire que 672 octets"
+            );
+            assert_eq!(ge.rec.failure_count, 1);
+            assert_eq!(ge.rec.first_failure.hresult, E_DSTORAGE_END_OF_FILE);
+            assert_eq!(ge.rec.first_failure.request.request.file_offset, 999_999);
+        }
 
         ds_queue_close(queue);
         let _ = std::fs::remove_dir_all(&base);

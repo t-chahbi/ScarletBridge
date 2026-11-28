@@ -9,6 +9,7 @@
 //! - Inversion Y Direct3D (`height = -height`), readback GPU→CPU (`vkCmdCopyImageToBuffer`),
 //!   export PPM et présentation Wayland/SDL3 (`vkCmdBlitImage`).
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -307,6 +308,56 @@ pub enum RenderCommand {
     },
     /// `Draw` avec un pipeline natif RDNA 2 : ressources et user data portés par la commande.
     NativeDraw(Box<NativeDrawCmd>),
+    /// Sélectionne la cible de rendu active par clé ressource (`0` = cible par défaut).
+    SetRenderTarget {
+        key: u64,
+        width: u32,
+        height: u32,
+    },
+    /// Efface explicitement la cible de rendu identifiée par sa clé ressource.
+    ClearTarget {
+        key: u64,
+        width: u32,
+        height: u32,
+        rgba: [f32; 4],
+    },
+}
+
+const MAX_OFFSCREEN_TARGETS: usize = 64;
+const MAX_OFFSCREEN_WIDTH: u32 = 1920;
+const MAX_OFFSCREEN_HEIGHT: u32 = 1080;
+
+/// Cible de rendu dédiée par ressource D3D12 (évite qu'un clear/draw offscreen écrase le backbuffer).
+struct OffscreenTarget {
+    logical_width: u32,
+    logical_height: u32,
+    width: u32,
+    height: u32,
+    color_image: vk::Image,
+    color_memory: vk::DeviceMemory,
+    color_view: vk::ImageView,
+    depth_image: vk::Image,
+    depth_memory: vk::DeviceMemory,
+    depth_view: vk::ImageView,
+    framebuffer: vk::Framebuffer,
+    initialized: bool,
+    generation: u64,
+    snapshot_image_id: Option<usize>,
+    snapshot_generation: u64,
+}
+
+fn clamp_target_extent(logical_w: u32, logical_h: u32) -> (u32, u32) {
+    let lw = logical_w.max(1);
+    let lh = logical_h.max(1);
+    if lw <= MAX_OFFSCREEN_WIDTH && lh <= MAX_OFFSCREEN_HEIGHT {
+        return (lw, lh);
+    }
+    let sx = MAX_OFFSCREEN_WIDTH as f64 / lw as f64;
+    let sy = MAX_OFFSCREEN_HEIGHT as f64 / lh as f64;
+    let scale = sx.min(sy);
+    let w = ((lw as f64 * scale).round() as u32).clamp(1, MAX_OFFSCREEN_WIDTH);
+    let h = ((lh as f64 * scale).round() as u32).clamp(1, MAX_OFFSCREEN_HEIGHT);
+    (w, h)
 }
 
 /// Renderer Vulkan 3D + Compute complet : cible couleur + depth buffer, descriptors CB/Texture/Sampler/SSBO,
@@ -342,8 +393,14 @@ pub struct VulkanRenderer {
     /// Pipelines compute natifs RDNA 2 (clé = identifiant dans `compute_pipelines`).
     native_cs: NativePipelines,
     native_images: Vec<Option<NativeImage>>,
+    /// Image de repli 1×1 liée quand un T# d'image de stockage est illisible.
+    native_fallback_storage: Option<usize>,
     native_pool: Option<vk::DescriptorPool>,
     // Optionnel : présentation directe vers un swapchain Wayland/SDL3.
+    color_image_initialized: bool,
+    default_rp_initialized: bool,
+    offscreen_targets: HashMap<u64, OffscreenTarget>,
+    active_rt_key: u64,
     surface_loader: Option<ash::khr::surface::Instance>,
     swapchain_loader: Option<ash::khr::swapchain::Device>,
     surface: Option<vk::SurfaceKHR>,
@@ -541,7 +598,12 @@ impl VulkanRenderer {
             native_gfx: NativePipelines::new(),
             native_cs: NativePipelines::new(),
             native_images: Vec::new(),
+            native_fallback_storage: None,
             native_pool: None,
+            color_image_initialized: false,
+            default_rp_initialized: false,
+            offscreen_targets: HashMap::new(),
+            active_rt_key: 0,
             surface_loader: None,
             swapchain_loader: None,
             surface: None,
@@ -938,6 +1000,8 @@ impl VulkanRenderer {
         self.depth_memory = depth_memory;
         self.depth_view = depth_view;
         self.framebuffer = framebuffer;
+        self.color_image_initialized = false;
+        self.default_rp_initialized = false;
         sb_info!(
             "renderer",
             "VulkanRenderer redimensionné à {width}x{height}"
@@ -1330,6 +1394,12 @@ impl VulkanRenderer {
         y: u32,
         z: u32,
     ) -> Result<(), GpuError> {
+        // Les pipelines compute natifs RDNA 2 partagent `self.compute_pipelines` mais utilisent
+        // leur propre `VkDescriptorSetLayout` (via `dispatch_native_ex`) : les exécuter ici avec
+        // `self.descriptor_set` provoquerait une faute GPUVM (`VK_ERROR_DEVICE_LOST`).
+        if self.native_cs.contains_key(&pipeline_id) {
+            return Ok(());
+        }
         let Some(Some(cp)) = self.compute_pipelines.get(pipeline_id) else {
             return Ok(());
         };
@@ -1389,6 +1459,226 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    /// Indique si une cible de rendu offscreen a déjà été initialisée pour `key`.
+    pub fn has_offscreen_target(&self, key: u64) -> bool {
+        key != 0
+            && self
+                .offscreen_targets
+                .get(&key)
+                .is_some_and(|t| t.initialized)
+    }
+
+    /// Nombre de cibles de rendu offscreen allouées.
+    pub fn offscreen_target_count(&self) -> usize {
+        self.offscreen_targets.len()
+    }
+
+    /// Liste des clés de cibles offscreen initialisées.
+    pub fn initialized_offscreen_keys(&self) -> Vec<u64> {
+        self.offscreen_targets
+            .iter()
+            .filter_map(|(&k, t)| t.initialized.then_some(k))
+            .collect()
+    }
+
+    /// Capture GPU→GPU (`vkCmdCopyImage`) d'une cible de rendu offscreen vers une `NativeImage`
+    /// échantillonnable (`SHADER_READ_ONLY_OPTIMAL`) pour les passes de composition / post-process.
+    pub fn snapshot_offscreen_target(&mut self, key: u64) -> Result<Option<usize>, GpuError> {
+        let (src_img, w, h, cur_gen, snap_id, snap_gen) = {
+            let Some(t) = self.offscreen_targets.get(&key) else {
+                return Ok(None);
+            };
+            if !t.initialized {
+                return Ok(None);
+            }
+            (
+                t.color_image,
+                t.width,
+                t.height,
+                t.generation,
+                t.snapshot_image_id,
+                t.snapshot_generation,
+            )
+        };
+        if let Some(id) = snap_id
+            && snap_gen == cur_gen
+        {
+            return Ok(Some(id));
+        }
+        let dst_id = match snap_id {
+            Some(id) => id,
+            None => {
+                let id = self.create_empty_native_image_2d(w, h, vk::Format::R8G8B8A8_UNORM)?;
+                if let Some(t) = self.offscreen_targets.get_mut(&key) {
+                    t.snapshot_image_id = Some(id);
+                }
+                id
+            }
+        };
+        let (dst_img, old_layout) = {
+            let Some(Some(ni)) = self.native_images.get(dst_id) else {
+                return Ok(None);
+            };
+            (ni.image, ni.layout)
+        };
+        let dev = &self.gpu.device;
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        // SAFETY: copie GPU-local `src_img` (`TRANSFER_SRC_OPTIMAL`) → `dst_img` (`SHADER_READ_ONLY_OPTIMAL`).
+        unsafe {
+            dev.reset_fences(&[self.fence])?;
+            dev.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())?;
+            dev.begin_command_buffer(
+                self.cmd_buf,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            let to_dst = vk::ImageMemoryBarrier::default()
+                .old_layout(old_layout)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(dst_img)
+                .subresource_range(range)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            dev.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_dst],
+            );
+            let region = [vk::ImageCopy {
+                src_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                dst_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                extent: vk::Extent3D {
+                    width: w,
+                    height: h,
+                    depth: 1,
+                },
+            }];
+            dev.cmd_copy_image(
+                self.cmd_buf,
+                src_img,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst_img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &region,
+            );
+            let to_read = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image(dst_img)
+                .subresource_range(range)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ);
+            dev.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_read],
+            );
+            dev.end_command_buffer(self.cmd_buf)?;
+            let cmd_bufs = [self.cmd_buf];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cmd_bufs)];
+            dev.queue_submit(self.gpu.graphics_queue, &submit, self.fence)?;
+            dev.wait_for_fences(&[self.fence], true, u64::MAX)?;
+        }
+        if let Some(Some(ni)) = self.native_images.get_mut(dst_id) {
+            ni.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        }
+        if let Some(t) = self.offscreen_targets.get_mut(&key) {
+            t.snapshot_generation = cur_gen;
+        }
+        Ok(Some(dst_id))
+    }
+
+    fn is_active_target_initialized(&self) -> bool {
+        if self.active_rt_key == 0 {
+            self.default_rp_initialized
+        } else {
+            self.offscreen_targets
+                .get(&self.active_rt_key)
+                .is_some_and(|t| t.initialized)
+        }
+    }
+
+    fn ensure_offscreen_target(
+        &mut self,
+        key: u64,
+        logical_w: u32,
+        logical_h: u32,
+    ) -> Result<bool, GpuError> {
+        if key == 0 {
+            return Ok(false);
+        }
+        if self.offscreen_targets.contains_key(&key) {
+            return Ok(true);
+        }
+        if self.offscreen_targets.len() >= MAX_OFFSCREEN_TARGETS {
+            return Ok(false);
+        }
+        let lw = logical_w.max(1);
+        let lh = logical_h.max(1);
+        let (width, height) = clamp_target_extent(lw, lh);
+        let (color_image, color_memory, color_view) =
+            create_color_target(&self.gpu, width, height)?;
+        let (depth_image, depth_memory, depth_view) =
+            create_depth_target(&self.gpu, width, height)?;
+        let views = [color_view, depth_view];
+        let fb_info = vk::FramebufferCreateInfo::default()
+            .render_pass(self.render_pass)
+            .attachments(&views)
+            .width(width)
+            .height(height)
+            .layers(1);
+        // SAFETY: création du framebuffer dédié à cette ressource D3D12.
+        let framebuffer = unsafe { self.gpu.device.create_framebuffer(&fb_info, None) }?;
+        self.offscreen_targets.insert(
+            key,
+            OffscreenTarget {
+                logical_width: lw,
+                logical_height: lh,
+                width,
+                height,
+                color_image,
+                color_memory,
+                color_view,
+                depth_image,
+                depth_memory,
+                depth_view,
+                framebuffer,
+                initialized: false,
+                generation: 0,
+                snapshot_image_id: None,
+                snapshot_generation: 0,
+            },
+        );
+        sb_debug!(
+            "renderer",
+            "OffscreenTarget 0x{key:x} créé ({width}x{height}, logique {lw}x{lh}, total={})",
+            self.offscreen_targets.len()
+        );
+        Ok(true)
+    }
+
     /// Exécute une liste mixte de commandes Compute + 3D sur le GPU Vulkan.
     pub fn execute_commands(&mut self, commands: &[RenderCommand]) -> Result<(), GpuError> {
         if commands.is_empty() {
@@ -1397,14 +1687,12 @@ impl VulkanRenderer {
 
         let mut active_graphics: Option<usize> = None;
         let mut active_compute: Option<usize> = None;
-        let mut ran_graphics_batch = false;
         let mut gfx_start = 0usize;
         let mut saw_draw = false;
 
         let flush_gfx = |renderer: &mut Self,
                          slice: &[RenderCommand],
-                         active_g: &mut Option<usize>,
-                         ran_gfx: &mut bool|
+                         active_g: &mut Option<usize>|
          -> Result<(), GpuError> {
             if slice.is_empty() {
                 return Ok(());
@@ -1420,8 +1708,14 @@ impl VulkanRenderer {
                 )
             });
             if has_render_work {
-                renderer.execute_batch(slice, !*ran_gfx, active_g)?;
-                *ran_gfx = true;
+                let has_clear = slice.iter().any(|c| {
+                    matches!(
+                        c,
+                        RenderCommand::Clear { .. } | RenderCommand::ClearDepth { .. }
+                    )
+                });
+                let do_clear = has_clear || !renderer.is_active_target_initialized();
+                renderer.execute_batch(slice, do_clear, active_g)?;
             } else {
                 // Pas de render pass nécessaire : applique simplement les mises à jour CB/Texture/PSO.
                 let mut desc_dirty = false;
@@ -1450,35 +1744,50 @@ impl VulkanRenderer {
 
         for (i, cmd) in commands.iter().enumerate() {
             match cmd {
+                RenderCommand::SetRenderTarget { key, width, height } => {
+                    flush_gfx(self, &commands[gfx_start..i], &mut active_graphics)?;
+                    if *key != 0 && self.ensure_offscreen_target(*key, *width, *height)? {
+                        self.active_rt_key = *key;
+                    } else {
+                        self.active_rt_key = 0;
+                    }
+                    gfx_start = i + 1;
+                    saw_draw = false;
+                }
+                RenderCommand::ClearTarget {
+                    key,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    flush_gfx(self, &commands[gfx_start..i], &mut active_graphics)?;
+                    let prev_rt = self.active_rt_key;
+                    if *key != 0 && self.ensure_offscreen_target(*key, *width, *height)? {
+                        self.active_rt_key = *key;
+                    } else {
+                        self.active_rt_key = 0;
+                    }
+                    let clear_cmd = [RenderCommand::Clear { rgba: *rgba }];
+                    let res = self.execute_batch(&clear_cmd, true, &mut active_graphics);
+                    self.active_rt_key = prev_rt;
+                    res?;
+                    gfx_start = i + 1;
+                    saw_draw = false;
+                }
                 RenderCommand::SetComputePipeline { pipeline_id } => {
-                    flush_gfx(
-                        self,
-                        &commands[gfx_start..i],
-                        &mut active_graphics,
-                        &mut ran_graphics_batch,
-                    )?;
+                    flush_gfx(self, &commands[gfx_start..i], &mut active_graphics)?;
                     active_compute = Some(*pipeline_id);
                     gfx_start = i + 1;
                     saw_draw = false;
                 }
                 RenderCommand::UpdateStorageBuffer { slot, data } => {
-                    flush_gfx(
-                        self,
-                        &commands[gfx_start..i],
-                        &mut active_graphics,
-                        &mut ran_graphics_batch,
-                    )?;
+                    flush_gfx(self, &commands[gfx_start..i], &mut active_graphics)?;
                     self.update_storage_buffer(*slot, data)?;
                     gfx_start = i + 1;
                     saw_draw = false;
                 }
                 RenderCommand::Dispatch { x, y, z } => {
-                    flush_gfx(
-                        self,
-                        &commands[gfx_start..i],
-                        &mut active_graphics,
-                        &mut ran_graphics_batch,
-                    )?;
+                    flush_gfx(self, &commands[gfx_start..i], &mut active_graphics)?;
                     if let Some(cp_id) = active_compute {
                         self.dispatch_compute(cp_id, *x, *y, *z)?;
                     }
@@ -1493,24 +1802,14 @@ impl VulkanRenderer {
                 RenderCommand::UpdateConstantBuffer { .. } | RenderCommand::BindTexture { .. }
                     if saw_draw =>
                 {
-                    flush_gfx(
-                        self,
-                        &commands[gfx_start..i],
-                        &mut active_graphics,
-                        &mut ran_graphics_batch,
-                    )?;
+                    flush_gfx(self, &commands[gfx_start..i], &mut active_graphics)?;
                     gfx_start = i;
                     saw_draw = false;
                 }
                 _ => {}
             }
         }
-        flush_gfx(
-            self,
-            &commands[gfx_start..],
-            &mut active_graphics,
-            &mut ran_graphics_batch,
-        )?;
+        flush_gfx(self, &commands[gfx_start..], &mut active_graphics)?;
         Ok(())
     }
 
@@ -1576,6 +1875,28 @@ impl VulkanRenderer {
         let mut native_temp = NativeTemp::default();
         let native_sets = self.native_prepare_draws(commands, &mut native_temp);
 
+        let (target_fb, target_w, target_h, logical_w, logical_h) = if self.active_rt_key != 0
+            && let Some(t) = self.offscreen_targets.get(&self.active_rt_key)
+        {
+            (
+                t.framebuffer,
+                t.width,
+                t.height,
+                t.logical_width,
+                t.logical_height,
+            )
+        } else {
+            (
+                self.framebuffer,
+                self.width,
+                self.height,
+                self.width,
+                self.height,
+            )
+        };
+        let vp_sx = target_w as f32 / logical_w.max(1) as f32;
+        let vp_sy = target_h as f32 / logical_h.max(1) as f32;
+
         let dev = &self.gpu.device;
         // SAFETY: enregistrement et soumission synchrone du CommandBuffer Vulkan.
         unsafe {
@@ -1607,12 +1928,12 @@ impl VulkanRenderer {
             };
             let rp_begin = vk::RenderPassBeginInfo::default()
                 .render_pass(rp)
-                .framebuffer(self.framebuffer)
+                .framebuffer(target_fb)
                 .render_area(vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
                     extent: vk::Extent2D {
-                        width: self.width,
-                        height: self.height,
+                        width: target_w,
+                        height: target_h,
                     },
                 })
                 .clear_values(&clear_vals);
@@ -1622,23 +1943,25 @@ impl VulkanRenderer {
             // Viewport Direct3D (+Y en haut via hauteur négative VK_KHR_maintenance1).
             let default_vp = [vk::Viewport {
                 x: 0.0,
-                y: self.height as f32,
-                width: self.width as f32,
-                height: -(self.height as f32),
+                y: target_h as f32,
+                width: target_w as f32,
+                height: -(target_h as f32),
                 min_depth: 0.0,
                 max_depth: 1.0,
             }];
             let default_sc = [vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
                 extent: vk::Extent2D {
-                    width: self.width,
-                    height: self.height,
+                    width: target_w,
+                    height: target_h,
                 },
             }];
             dev.cmd_set_viewport(self.cmd_buf, 0, &default_vp);
             dev.cmd_set_scissor(self.cmd_buf, 0, &default_sc);
 
             // Re-lier le pipeline actif si continuation de batch.
+            let mut legacy_pipeline_bound = false;
+            let mut index_buffer_bound = false;
             if let Some(pid) = *active_pipeline
                 && let Some(Some(gp)) = self.pipelines.get(pid)
             {
@@ -1653,6 +1976,7 @@ impl VulkanRenderer {
                         &[self.descriptor_set],
                         &[],
                     );
+                    legacy_pipeline_bound = true;
                 }
             }
 
@@ -1665,11 +1989,15 @@ impl VulkanRenderer {
                         width,
                         height,
                     } => {
+                        let vx = x * vp_sx;
+                        let vy = y * vp_sy;
+                        let vw = (width * vp_sx).max(1.0);
+                        let vh = (height * vp_sy).max(1.0);
                         let vp = [vk::Viewport {
-                            x,
-                            y: y + height,
-                            width,
-                            height: -height,
+                            x: vx,
+                            y: vy + vh,
+                            width: vw,
+                            height: -vh,
                             min_depth: 0.0,
                             max_depth: 1.0,
                         }];
@@ -1681,14 +2009,18 @@ impl VulkanRenderer {
                         width,
                         height,
                     } => {
+                        let sx_i = ((x.max(0) as f32) * vp_sx).round() as i32;
+                        let sy_i = ((y.max(0) as f32) * vp_sy).round() as i32;
+                        let sw = ((width as f32) * vp_sx).round().max(1.0) as u32;
+                        let sh = ((height as f32) * vp_sy).round().max(1.0) as u32;
                         let sc = [vk::Rect2D {
                             offset: vk::Offset2D {
-                                x: x.max(0),
-                                y: y.max(0),
+                                x: sx_i.max(0),
+                                y: sy_i.max(0),
                             },
                             extent: vk::Extent2D {
-                                width: width.max(1),
-                                height: height.max(1),
+                                width: sw,
+                                height: sh,
                             },
                         }];
                         dev.cmd_set_scissor(self.cmd_buf, 0, &sc);
@@ -1710,7 +2042,13 @@ impl VulkanRenderer {
                                     &[self.descriptor_set],
                                     &[],
                                 );
+                                legacy_pipeline_bound = true;
+                            } else {
+                                legacy_pipeline_bound = false;
                             }
+                        } else {
+                            *active_pipeline = None;
+                            legacy_pipeline_bound = false;
                         }
                     }
                     RenderCommand::NativeDraw(ref nd) => {
@@ -1730,14 +2068,29 @@ impl VulkanRenderer {
                                 &[set],
                                 &[],
                             );
-                            dev.cmd_draw(
-                                self.cmd_buf,
-                                nd.vertex_count,
-                                nd.instance_count.max(1),
-                                nd.first_vertex,
-                                nd.first_instance,
-                            );
-                            draw_count += 1;
+                            if let Some((first_index, vertex_offset)) = nd.indexed {
+                                if index_buffer_bound {
+                                    dev.cmd_draw_indexed(
+                                        self.cmd_buf,
+                                        nd.vertex_count,
+                                        nd.instance_count.max(1),
+                                        first_index,
+                                        vertex_offset,
+                                        nd.first_instance,
+                                    );
+                                    draw_count += 1;
+                                }
+                            } else {
+                                dev.cmd_draw(
+                                    self.cmd_buf,
+                                    nd.vertex_count,
+                                    nd.instance_count.max(1),
+                                    nd.first_vertex,
+                                    nd.first_instance,
+                                );
+                                draw_count += 1;
+                            }
+                            legacy_pipeline_bound = false;
                             // Le pipeline actif suivant (hors natif) doit être relié.
                             if let Some(pid) = *active_pipeline
                                 && pid != nd.pipeline_id
@@ -1757,6 +2110,7 @@ impl VulkanRenderer {
                                     &[self.descriptor_set],
                                     &[],
                                 );
+                                legacy_pipeline_bound = true;
                             }
                         }
                     }
@@ -1768,6 +2122,7 @@ impl VulkanRenderer {
                     RenderCommand::SetIndexBuffer { .. } => {
                         if let Some((buf, itype)) = ib_by_cmd[i] {
                             dev.cmd_bind_index_buffer(self.cmd_buf, buf, 0, itype);
+                            index_buffer_bound = true;
                         }
                     }
                     RenderCommand::Draw {
@@ -1775,7 +2130,7 @@ impl VulkanRenderer {
                         instance_count,
                         first_vertex,
                         first_instance,
-                    } => {
+                    } if legacy_pipeline_bound => {
                         dev.cmd_draw(
                             self.cmd_buf,
                             vertex_count,
@@ -1791,7 +2146,7 @@ impl VulkanRenderer {
                         first_index,
                         vertex_offset,
                         first_instance,
-                    } => {
+                    } if legacy_pipeline_bound && index_buffer_bound => {
                         dev.cmd_draw_indexed(
                             self.cmd_buf,
                             index_count,
@@ -1820,6 +2175,15 @@ impl VulkanRenderer {
             }
             self.native_release(native_temp);
 
+            if self.active_rt_key != 0 {
+                if let Some(t) = self.offscreen_targets.get_mut(&self.active_rt_key) {
+                    t.initialized = true;
+                    t.generation = t.generation.wrapping_add(1);
+                }
+            } else {
+                self.color_image_initialized = true;
+                self.default_rp_initialized = true;
+            }
             sb_debug!(
                 "renderer",
                 "exécution GPU Vulkan terminée ({draw_count} draw call(s), clear={clear_rgba:?})"
@@ -1829,8 +2193,87 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    /// Blit l'image rendue vers le swapchain Wayland/SDL3 si attaché.
+    /// Recrée le swapchain Wayland/SDL3 après redimensionnement (`OUT_OF_DATE` / `SUBOPTIMAL`).
+    fn recreate_swapchain(&mut self) -> Result<(), GpuError> {
+        let (Some(surface_loader), Some(swapchain_loader), Some(surface)) = (
+            self.surface_loader.as_ref(),
+            self.swapchain_loader.as_ref(),
+            self.surface,
+        ) else {
+            return Ok(());
+        };
+        // SAFETY: attente idle avant recréation du swapchain sur la surface existante.
+        unsafe {
+            let _ = self.gpu.device.device_wait_idle();
+            let caps = surface_loader
+                .get_physical_device_surface_capabilities(self.gpu.physical_device, surface)?;
+            let formats = surface_loader
+                .get_physical_device_surface_formats(self.gpu.physical_device, surface)?;
+            let fmt = formats
+                .iter()
+                .copied()
+                .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
+                .or_else(|| formats.first().copied())
+                .ok_or(GpuError::NoSurface)?;
+
+            let extent = if caps.current_extent.width != u32::MAX {
+                caps.current_extent
+            } else {
+                vk::Extent2D {
+                    width: self
+                        .swapchain_extent
+                        .width
+                        .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                    height: self
+                        .swapchain_extent
+                        .height
+                        .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+                }
+            };
+            if extent.width == 0 || extent.height == 0 {
+                return Ok(());
+            }
+
+            let image_count = (caps.min_image_count + 1).min(if caps.max_image_count == 0 {
+                3
+            } else {
+                caps.max_image_count
+            });
+            let old = self.swapchain.unwrap_or(vk::SwapchainKHR::null());
+            let sc_info = vk::SwapchainCreateInfoKHR::default()
+                .surface(surface)
+                .min_image_count(image_count)
+                .image_format(fmt.format)
+                .image_color_space(fmt.color_space)
+                .image_extent(extent)
+                .image_array_layers(1)
+                .image_usage(
+                    vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                )
+                .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .pre_transform(caps.current_transform)
+                .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                .present_mode(vk::PresentModeKHR::FIFO)
+                .clipped(true)
+                .old_swapchain(old);
+            let new_sc = swapchain_loader.create_swapchain(&sc_info, None)?;
+            if old != vk::SwapchainKHR::null() {
+                swapchain_loader.destroy_swapchain(old, None);
+            }
+            self.swapchain_images = swapchain_loader.get_swapchain_images(new_sc)?;
+            self.swapchain = Some(new_sc);
+            self.swapchain_extent = extent;
+        }
+        Ok(())
+    }
+
+    /// Blit l'image rendue par défaut vers le swapchain Wayland/SDL3 si attaché.
     pub fn present_to_surface(&mut self) -> Result<(), GpuError> {
+        self.present_target_to_surface(0)
+    }
+
+    /// Blit la cible identifiée par `key` (ou la cible par défaut si `key == 0` / absente) vers le swapchain.
+    pub fn present_target_to_surface(&mut self, key: u64) -> Result<(), GpuError> {
         let (Some(sc_loader), Some(swapchain), Some(img_avail), Some(ren_fin)) = (
             self.swapchain_loader.as_ref(),
             self.swapchain,
@@ -1840,11 +2283,35 @@ impl VulkanRenderer {
             return Ok(());
         };
 
+        let (src_img, src_w, src_h, src_is_default) = if key != 0
+            && let Some(t) = self.offscreen_targets.get(&key)
+            && t.initialized
+        {
+            (t.color_image, t.width, t.height, false)
+        } else {
+            (self.color_image, self.width, self.height, true)
+        };
+
         let dev = &self.gpu.device;
+        let mut need_recreate = false;
         // SAFETY: acquisition swapchain + `vkCmdBlitImage` + `queue_present`.
         unsafe {
-            let (idx, _) =
-                sc_loader.acquire_next_image(swapchain, u64::MAX, img_avail, vk::Fence::null())?;
+            let (idx, suboptimal) = match sc_loader.acquire_next_image(
+                swapchain,
+                u64::MAX,
+                img_avail,
+                vk::Fence::null(),
+            ) {
+                Ok(pair) => pair,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    self.recreate_swapchain()?;
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if suboptimal {
+                need_recreate = true;
+            }
             let dst_img = self.swapchain_images[idx as usize];
 
             dev.reset_fences(&[self.fence])?;
@@ -1859,6 +2326,51 @@ impl VulkanRenderer {
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
                 .level_count(1)
                 .layer_count(1);
+
+            if src_is_default && !self.color_image_initialized {
+                let src_to_clear = vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(self.color_image)
+                    .subresource_range(range)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                dev.cmd_pipeline_barrier(
+                    self.cmd_buf,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[src_to_clear],
+                );
+                let clear = vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                };
+                dev.cmd_clear_color_image(
+                    self.cmd_buf,
+                    self.color_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear,
+                    &[range],
+                );
+                let src_to_read = vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .image(self.color_image)
+                    .subresource_range(range)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                dev.cmd_pipeline_barrier(
+                    self.cmd_buf,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[src_to_read],
+                );
+                self.color_image_initialized = true;
+            }
 
             let dst_to_transfer = vk::ImageMemoryBarrier::default()
                 .old_layout(vk::ImageLayout::UNDEFINED)
@@ -1886,8 +2398,8 @@ impl VulkanRenderer {
                 src_offsets: [
                     vk::Offset3D { x: 0, y: 0, z: 0 },
                     vk::Offset3D {
-                        x: self.width as i32,
-                        y: self.height as i32,
+                        x: src_w as i32,
+                        y: src_h as i32,
                         z: 1,
                     },
                 ],
@@ -1908,7 +2420,7 @@ impl VulkanRenderer {
             }];
             dev.cmd_blit_image(
                 self.cmd_buf,
-                self.color_image,
+                src_img,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 dst_img,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1952,17 +2464,51 @@ impl VulkanRenderer {
                 .wait_semaphores(&sig_sems)
                 .swapchains(&swapchains)
                 .image_indices(&indices);
-            if let Err(err) = sc_loader.queue_present(self.gpu.graphics_queue, &present) {
-                sb_warn!("renderer", "queue_present: {err}");
+            match sc_loader.queue_present(self.gpu.graphics_queue, &present) {
+                Ok(sub) => {
+                    if sub {
+                        need_recreate = true;
+                    }
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR) => {
+                    need_recreate = true;
+                }
+                Err(err) => sb_warn!("renderer", "queue_present: {err}"),
             }
+        }
+        if need_recreate {
+            let _ = self.recreate_swapchain();
         }
         Ok(())
     }
 
     /// Relit les pixels RGBA8 réellement rendus par le GPU (`vkCmdCopyImageToBuffer`).
     pub fn readback_rgba(&self) -> Result<Vec<u8>, GpuError> {
+        let (_, _, px) = self.readback_target_rgba(0)?;
+        Ok(px)
+    }
+
+    /// Relit les pixels RGBA8 d'une cible identifiée par `key` (`0` = cible par défaut).
+    pub fn readback_target_rgba(&self, key: u64) -> Result<(u32, u32, Vec<u8>), GpuError> {
+        let (src_img, w, h, initialized) = if key != 0
+            && let Some(t) = self.offscreen_targets.get(&key)
+            && t.initialized
+        {
+            (t.color_image, t.width, t.height, true)
+        } else {
+            (
+                self.color_image,
+                self.width,
+                self.height,
+                self.color_image_initialized,
+            )
+        };
+        let byte_len = (w as usize) * (h as usize) * 4;
+        if !initialized {
+            return Ok((w, h, vec![0u8; byte_len]));
+        }
+
         let dev = &self.gpu.device;
-        let byte_len = (self.width as usize) * (self.height as usize) * 4;
         let (staging_buf, staging_mem) = create_host_buffer_raw(
             &self.gpu,
             byte_len as u64,
@@ -1970,7 +2516,7 @@ impl VulkanRenderer {
             None,
         )?;
 
-        // SAFETY: copie GPU `color_image` (en `TRANSFER_SRC_OPTIMAL`) → `staging_buf`.
+        // SAFETY: copie GPU `src_img` (en `TRANSFER_SRC_OPTIMAL`) → `staging_buf`.
         unsafe {
             dev.reset_fences(&[self.fence])?;
             dev.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())?;
@@ -1992,14 +2538,14 @@ impl VulkanRenderer {
                 },
                 image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
                 image_extent: vk::Extent3D {
-                    width: self.width,
-                    height: self.height,
+                    width: w,
+                    height: h,
                     depth: 1,
                 },
             }];
             dev.cmd_copy_image_to_buffer(
                 self.cmd_buf,
-                self.color_image,
+                src_img,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 staging_buf,
                 &region,
@@ -2019,16 +2565,21 @@ impl VulkanRenderer {
             dev.destroy_buffer(staging_buf, None);
             dev.free_memory(staging_mem, None);
 
-            Ok(pixels)
+            Ok((w, h, pixels))
         }
     }
 
     /// Sauvegarde le rendu GPU courant au format PPM (P6) pour inspection visuelle rapide.
     pub fn save_ppm(&self, path: &Path) -> Result<(), String> {
-        let rgba = self.readback_rgba().map_err(|e| e.to_string())?;
+        self.save_target_ppm(0, path)
+    }
+
+    /// Sauvegarde la cible identifiée par `key` (`0` = défaut) au format PPM (P6).
+    pub fn save_target_ppm(&self, key: u64, path: &Path) -> Result<(), String> {
+        let (w, h, rgba) = self.readback_target_rgba(key).map_err(|e| e.to_string())?;
         let mut f = File::create(path).map_err(|e| e.to_string())?;
-        writeln!(f, "P6\n{} {}\n255", self.width, self.height).map_err(|e| e.to_string())?;
-        let mut rgb = Vec::with_capacity((self.width * self.height * 3) as usize);
+        writeln!(f, "P6\n{w} {h}\n255").map_err(|e| e.to_string())?;
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
         for px in rgba.as_chunks::<4>().0 {
             rgb.push(px[0]);
             rgb.push(px[1]);
@@ -2081,6 +2632,15 @@ impl Drop for VulkanRenderer {
             dev.destroy_descriptor_pool(self.descriptor_pool, None);
             dev.destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             dev.destroy_fence(self.fence, None);
+            for (_, t) in self.offscreen_targets.drain() {
+                dev.destroy_framebuffer(t.framebuffer, None);
+                dev.destroy_image_view(t.color_view, None);
+                dev.destroy_image(t.color_image, None);
+                dev.free_memory(t.color_memory, None);
+                dev.destroy_image_view(t.depth_view, None);
+                dev.destroy_image(t.depth_image, None);
+                dev.free_memory(t.depth_memory, None);
+            }
             dev.destroy_framebuffer(self.framebuffer, None);
             dev.destroy_render_pass(self.render_pass, None);
             dev.destroy_render_pass(self.render_pass_load, None);
@@ -2114,7 +2674,11 @@ fn create_color_target(
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
         .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+        .usage(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        )
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
     // SAFETY: allocation cible couleur GPU.
@@ -2735,5 +3299,74 @@ mod tests {
             clipped[0] > 240 && clipped[1] < 15 && clipped[2] < 15,
             "scissor clipping incorrect: {clipped:?}"
         );
+    }
+
+    #[test]
+    fn offscreen_targets_isolate_clears_and_scale_4k_extent() {
+        assert_eq!(clamp_target_extent(3840, 2160), (1920, 1080));
+        assert_eq!(clamp_target_extent(1280, 720), (1280, 720));
+
+        let Ok(gpu) = GpuContext::new(false) else {
+            return;
+        };
+        let mut renderer = VulkanRenderer::new(gpu, 64, 64).expect("init VulkanRenderer");
+
+        let target_a = 0x1000_0001u64;
+        let target_b = 0x1000_0002u64;
+        renderer
+            .execute_commands(&[
+                RenderCommand::ClearTarget {
+                    key: target_a,
+                    width: 64,
+                    height: 64,
+                    rgba: [0.0, 1.0, 0.0, 1.0],
+                },
+                RenderCommand::SetRenderTarget {
+                    key: target_b,
+                    width: 64,
+                    height: 64,
+                },
+                RenderCommand::ClearTarget {
+                    key: target_b,
+                    width: 64,
+                    height: 64,
+                    rgba: [1.0, 0.0, 0.0, 1.0],
+                },
+            ])
+            .expect("isolation cibles offscreen");
+
+        assert!(renderer.has_offscreen_target(target_a));
+        assert!(renderer.has_offscreen_target(target_b));
+
+        let (wa, ha, rgba_a) = renderer
+            .readback_target_rgba(target_a)
+            .expect("readback cible A");
+        assert_eq!((wa, ha), (64, 64));
+        assert!(
+            rgba_a[0] < 10 && rgba_a[1] > 245 && rgba_a[2] < 10,
+            "cible A écrasée par cible B : {:?}",
+            &rgba_a[..4]
+        );
+
+        let (wb, hb, rgba_b) = renderer
+            .readback_target_rgba(target_b)
+            .expect("readback cible B");
+        assert_eq!((wb, hb), (64, 64));
+        assert!(
+            rgba_b[0] > 245 && rgba_b[1] < 10 && rgba_b[2] < 10,
+            "cible B incorrecte : {:?}",
+            &rgba_b[..4]
+        );
+
+        // Snapshot GPU→GPU RT->SRV : alloue puis réutilise la même NativeImage tant que la génération ne change pas.
+        let snap1 = renderer
+            .snapshot_offscreen_target(target_a)
+            .expect("snapshot cible A")
+            .expect("image native créée");
+        let snap2 = renderer
+            .snapshot_offscreen_target(target_a)
+            .expect("snapshot cible A (cache)")
+            .expect("image native réutilisée");
+        assert_eq!(snap1, snap2);
     }
 }

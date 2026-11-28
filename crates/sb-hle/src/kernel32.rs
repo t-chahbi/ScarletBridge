@@ -282,6 +282,7 @@ pub fn exports() -> HashMap<&'static str, usize> {
     reg_sync!("GetThreadPriority", GetThreadPriority);
     reg_sync!("SetThreadAffinityMask", SetThreadAffinityMask);
     reg_sync!("SetThreadIdealProcessor", SetThreadIdealProcessor);
+    reg_sync!("SetThreadIdealProcessorEx", SetThreadIdealProcessorEx);
     reg_sync!("SetThreadDescription", SetThreadDescription);
     reg_sync!("GetActiveProcessorCount", GetActiveProcessorCount);
     reg_sync!("GetCurrentProcessorNumber", GetCurrentProcessorNumber);

@@ -89,9 +89,12 @@ pub enum NativeBinding {
 pub struct NativeStageState {
     pub user_data: Vec<u32>,
     pub bindings: Vec<NativeBinding>,
+    /// Stride matériel (octets) par ressource tampon (`V#.stride` ou `vb.stride_in_bytes`).
+    /// Transmis dans `user_data[32 + binding]` pour les instructions `idxen` dynamiques.
+    pub buffer_strides: Vec<u32>,
 }
 
-/// `Draw` natif (VS + PS).
+/// `Draw` natif (VS + PS), indexé (`indexed = Some((first_index, vertex_offset))`) ou non.
 #[derive(Debug, Clone)]
 pub struct NativeDrawCmd {
     pub pipeline_id: usize,
@@ -99,6 +102,7 @@ pub struct NativeDrawCmd {
     pub instance_count: u32,
     pub first_vertex: u32,
     pub first_instance: u32,
+    pub indexed: Option<(u32, i32)>,
     pub vs: NativeStageState,
     pub ps: NativeStageState,
 }
@@ -132,12 +136,12 @@ pub struct NativeImage {
     pub depth: u32,
     pub dim: NativeImageDim,
     pub format: vk::Format,
-    image: vk::Image,
+    pub(super) image: vk::Image,
     memory: vk::DeviceMemory,
     texel_bytes: u32,
     /// Layout courant au repos : `UNDEFINED` avant le premier téléversement, puis
     /// `SHADER_READ_ONLY_OPTIMAL` (les images de stockage y reviennent après chaque dispatch).
-    layout: vk::ImageLayout,
+    pub(super) layout: vk::ImageLayout,
     /// Le format permet l'usage `STORAGE` (image de stockage).
     storage_capable: bool,
 }
@@ -173,6 +177,46 @@ struct NativeStageInfo {
     stage: NativeStage,
     meta: NativeShaderMeta,
     bindings: Vec<NativeBindingUse>,
+    inline_samplers: Vec<(u32, NativeSamplerDesc)>,
+}
+
+/// Décode les champs d'adressage et de filtrage d'un descripteur `S#` GFX10/RDNA 2 (4 dwords)
+/// vers [`NativeSamplerDesc`].
+fn decode_inline_sampler_desc(words: [u32; 4]) -> NativeSamplerDesc {
+    let addr = |mode: u32| match mode {
+        0 => vk::SamplerAddressMode::REPEAT,
+        1 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        2 | 3 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        4 | 5 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+        6 | 7 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+        _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+    };
+    let w0 = words[0];
+    let w2 = words[2];
+    let mag_linear = ((w2 >> 20) & 0x3) >= 2;
+    let min_linear = ((w2 >> 22) & 0x3) >= 2;
+    let mip_linear = ((w2 >> 26) & 0x3) >= 2;
+    NativeSamplerDesc {
+        address_u: addr(w0 & 0x7),
+        address_v: addr((w0 >> 3) & 0x7),
+        address_w: addr((w0 >> 6) & 0x7),
+        mag_filter: if mag_linear {
+            vk::Filter::LINEAR
+        } else {
+            vk::Filter::NEAREST
+        },
+        min_filter: if min_linear {
+            vk::Filter::LINEAR
+        } else {
+            vk::Filter::NEAREST
+        },
+        mipmap_mode: if mip_linear {
+            vk::SamplerMipmapMode::LINEAR
+        } else {
+            vk::SamplerMipmapMode::NEAREST
+        },
+        ..NativeSamplerDesc::default()
+    }
 }
 
 /// Layout et liaisons d'un pipeline natif.
@@ -219,7 +263,13 @@ pub fn native_format_texel_bytes(f: vk::Format) -> Option<u32> {
         | F::R8G8B8A8_SINT
         | F::B8G8R8A8_UNORM
         | F::B8G8R8A8_SRGB => 4,
-        F::R16G16_SFLOAT | F::R16G16_UNORM | F::R32_SFLOAT | F::R32_UINT | F::R32_SINT => 4,
+        F::R16G16_SFLOAT
+        | F::R16G16_UNORM
+        | F::R32_SFLOAT
+        | F::R32_UINT
+        | F::R32_SINT
+        | F::A2B10G10R10_UNORM_PACK32
+        | F::B10G11R11_UFLOAT_PACK32 => 4,
         F::R16G16B16A16_SFLOAT | F::R16G16B16A16_UNORM | F::R32G32_SFLOAT => 8,
         F::R32G32B32A32_SFLOAT => 16,
         _ => return None,
@@ -255,11 +305,18 @@ fn load_stage(blob: &[u8], want: NativeStage) -> Result<(NativeStageInfo, Vec<u3
         ));
     }
     let t = sh.translate().map_err(|e| e.to_string())?;
+    let inline_samplers = t
+        .info
+        .inline_samplers
+        .iter()
+        .map(|s| (s.binding, decode_inline_sampler_desc(s.words)))
+        .collect();
     Ok((
         NativeStageInfo {
             stage: want,
             meta: sh.meta,
             bindings: t.bindings,
+            inline_samplers,
         },
         t.spirv,
         t.info.uses_exec_mask,
@@ -268,6 +325,18 @@ fn load_stage(blob: &[u8], want: NativeStage) -> Result<(NativeStageInfo, Vec<u3
 
 impl VulkanRenderer {
     // ------------------------------------------------------------ images
+
+    /// Crée (une fois) l'image 1×1 liée à la place d'un T# de stockage illisible.
+    fn ensure_native_fallback_storage(&mut self) -> Result<usize, String> {
+        if let Some(id) = self.native_fallback_storage
+            && matches!(self.native_images.get(id), Some(Some(_)))
+        {
+            return Ok(id);
+        }
+        let id = self.create_native_image(1, 1, vk::Format::R32_UINT, &[0u8; 4])?;
+        self.native_fallback_storage = Some(id);
+        Ok(id)
+    }
 
     /// Crée une image 2D (mip 0) de `format` et y téléverse `data` (pixels linéaires serrés,
     /// `width * height * texel_bytes` octets). Renvoie son identifiant.
@@ -412,6 +481,81 @@ impl VulkanRenderer {
             "renderer",
             "image native #{id} créée ({width}x{height}x{depth} {dim:?} {format:?}, stockage={storage_capable})"
         );
+        Ok(id)
+    }
+
+    /// Crée une image native 2D vide en VRAM (destinée à recevoir un `vkCmdCopyImage` GPU→GPU).
+    pub(crate) fn create_empty_native_image_2d(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+    ) -> Result<usize, GpuError> {
+        let texel_bytes = native_format_texel_bytes(format).unwrap_or(4);
+        let gpu = Arc::clone(&self.gpu);
+        let dev = &gpu.device;
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: width.max(1),
+                height: height.max(1),
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: création d'une image 2D GPU-local pour snapshot RT->SRV.
+        let (image, memory) = unsafe {
+            let image = dev.create_image(&img_info, None)?;
+            let reqs = dev.get_image_memory_requirements(image);
+            let ty = gpu
+                .find_memory_type(reqs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .or_else(|| {
+                    gpu.find_memory_type(reqs.memory_type_bits, vk::MemoryPropertyFlags::empty())
+                })
+                .ok_or(GpuError::Vk(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
+            let memory = match dev.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(reqs.size)
+                    .memory_type_index(ty),
+                None,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    dev.destroy_image(image, None);
+                    return Err(e.into());
+                }
+            };
+            if let Err(e) = dev.bind_image_memory(image, memory, 0) {
+                dev.destroy_image(image, None);
+                dev.free_memory(memory, None);
+                return Err(e.into());
+            }
+            (image, memory)
+        };
+        let id = self.native_images.len();
+        self.native_images.push(Some(NativeImage {
+            gpu,
+            width: width.max(1),
+            height: height.max(1),
+            depth: 1,
+            dim: NativeImageDim::D2,
+            format,
+            image,
+            memory,
+            texel_bytes,
+            layout: vk::ImageLayout::UNDEFINED,
+            storage_capable: false,
+        }));
         Ok(id)
     }
 
@@ -591,7 +735,7 @@ impl VulkanRenderer {
         let (ps_info, ps_spv, ps_exec) =
             load_stage(ps_blob, NativeStage::Pixel).map_err(|e| format!("PS natif : {e}"))?;
         if vs_exec || ps_exec {
-            sb_warn!(
+            sb_debug!(
                 "renderer",
                 "pipeline natif : un étage graphique modifie EXEC ; la taille de sous-groupe est choisie par le pilote (hypothèse : égale à la taille de vague)"
             );
@@ -662,11 +806,19 @@ impl VulkanRenderer {
                 pipeline,
             }));
             self.native_gfx.insert(id, info);
-            sb_info!(
-                "renderer",
-                "VkPipeline graphique natif RDNA 2 #{id} compilé sur '{}'",
-                self.gpu.caps.device_name
-            );
+            if id == 0 || id.is_multiple_of(250) {
+                sb_info!(
+                    "renderer",
+                    "VkPipeline graphique natif RDNA 2 #{id} compilé sur '{}'",
+                    self.gpu.caps.device_name
+                );
+            } else {
+                sb_debug!(
+                    "renderer",
+                    "VkPipeline graphique natif RDNA 2 #{id} compilé sur '{}'",
+                    self.gpu.caps.device_name
+                );
+            }
             Ok(id)
         }
     }
@@ -748,16 +900,24 @@ impl VulkanRenderer {
                 pipeline,
             }));
             self.native_cs.insert(id, info);
-            sb_info!(
-                "renderer",
-                "VkPipeline compute natif RDNA 2 #{id} compilé sur '{}' (wave{wave}{})",
-                self.gpu.caps.device_name,
-                if force_wave {
-                    ", sous-groupe imposé"
-                } else {
-                    ""
-                }
-            );
+            let sub = if force_wave {
+                ", sous-groupe imposé"
+            } else {
+                ""
+            };
+            if id == 0 || id.is_multiple_of(50) {
+                sb_info!(
+                    "renderer",
+                    "VkPipeline compute natif RDNA 2 #{id} compilé sur '{}' (wave{wave}{sub})",
+                    self.gpu.caps.device_name,
+                );
+            } else {
+                sb_debug!(
+                    "renderer",
+                    "VkPipeline compute natif RDNA 2 #{id} compilé sur '{}' (wave{wave}{sub})",
+                    self.gpu.caps.device_name,
+                );
+            }
             Ok(id)
         }
     }
@@ -873,6 +1033,17 @@ impl VulkanRenderer {
                 .ok_or_else(|| "état d'étage manquant".to_string())?;
             for b in &st.bindings {
                 match b.resource {
+                    None if b.kind == "sampler" => {
+                        let desc = st
+                            .inline_samplers
+                            .iter()
+                            .find(|(bind, _)| *bind == b.binding)
+                            .map(|(_, d)| *d)
+                            .unwrap_or_default();
+                        let smp = self.native_sampler(&desc, temp)?;
+                        img_infos.push(vk::DescriptorImageInfo::default().sampler(smp));
+                        items.push(Item::Smp(b.binding, img_infos.len() - 1));
+                    }
                     None => {
                         debug_assert_eq!(b.binding, USER_DATA_BINDING);
                         if user_done {
@@ -891,11 +1062,24 @@ impl VulkanRenderer {
                                 return Err("user data différent entre étages".into());
                             }
                         }
-                        let bytes: Vec<u8> = longest
-                            .user_data
-                            .iter()
-                            .flat_map(|w| w.to_le_bytes())
-                            .collect();
+                        let mut words = vec![0u32; 97];
+                        for (idx, &w) in longest.user_data.iter().take(32).enumerate() {
+                            words[idx] = w;
+                        }
+                        for (s_idx, stage_info) in info.stages.iter().enumerate() {
+                            if let Some(st_state) = states.get(s_idx) {
+                                for sb in &stage_info.bindings {
+                                    if let Some(r_idx) = sb.resource
+                                        && let Some(&stride) = st_state.buffer_strides.get(r_idx)
+                                        && stride != 0
+                                        && let Some(slot) = words.get_mut(32 + sb.binding as usize)
+                                    {
+                                        *slot = stride;
+                                    }
+                                }
+                            }
+                        }
+                        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                         let buf = make_buffer(&bytes, temp)?;
                         buf_infos.push(
                             vk::DescriptorBufferInfo::default()
@@ -975,15 +1159,52 @@ impl VulkanRenderer {
                                 items.push(Item::Sto(b.binding, img_infos.len() - 1));
                             }
                             ("storage_image", _) => {
-                                return Err(format!(
-                                    "ressource {r} : image de stockage non résolue (T# illisible, format ou dimension non supportés) ; aucune image de repli n'est inscriptible"
-                                ));
+                                static LOGGED: std::sync::atomic::AtomicU32 =
+                                    std::sync::atomic::AtomicU32::new(0);
+                                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                                    sb_warn!(
+                                        "renderer",
+                                        "ressource {r} : image de stockage non résolue (T# illisible) ; image de repli liée"
+                                    );
+                                }
+                                let Some(id) = self.native_fallback_storage else {
+                                    return Err(format!(
+                                        "ressource {r} : image de stockage non résolue (T# illisible) et aucune image de repli"
+                                    ));
+                                };
+                                let Some(Some(img)) = self.native_images.get(id) else {
+                                    return Err("image de repli de stockage absente".into());
+                                };
+                                let id_sw = [
+                                    vk::ComponentSwizzle::IDENTITY,
+                                    vk::ComponentSwizzle::IDENTITY,
+                                    vk::ComponentSwizzle::IDENTITY,
+                                    vk::ComponentSwizzle::IDENTITY,
+                                ];
+                                let view = self.native_view(img, id_sw, temp)?;
+                                img_infos.push(
+                                    vk::DescriptorImageInfo::default()
+                                        .image_view(view)
+                                        .image_layout(vk::ImageLayout::GENERAL),
+                                );
+                                items.push(Item::Sto(b.binding, img_infos.len() - 1));
                             }
                             ("sampled_image", _) => {
-                                sb_warn!(
-                                    "renderer",
-                                    "ressource {r} (T#) non résolue : texture blanche liée"
-                                );
+                                static LOGGED_UNRES_T: std::sync::atomic::AtomicU32 =
+                                    std::sync::atomic::AtomicU32::new(0);
+                                if LOGGED_UNRES_T.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    < 3
+                                {
+                                    sb_warn!(
+                                        "renderer",
+                                        "ressource {r} (T#) non résolue : texture blanche liée"
+                                    );
+                                } else {
+                                    sb_debug!(
+                                        "renderer",
+                                        "ressource {r} (T#) non résolue : texture blanche liée"
+                                    );
+                                }
                                 let view = self
                                     .textures
                                     .first()
@@ -1163,6 +1384,9 @@ impl VulkanRenderer {
                 return out;
             }
         };
+        if let Err(e) = self.ensure_native_fallback_storage() {
+            sb_warn!("renderer", "image de repli de stockage : {e}");
+        }
         for (i, c) in commands.iter().enumerate() {
             let RenderCommand::NativeDraw(nd) = c else {
                 continue;
@@ -1214,6 +1438,9 @@ impl VulkanRenderer {
         let (pipeline, layout) = (cp.pipeline, cp.layout);
         let n_res = info.stages[0].meta.resources.len();
         let pool = self.ensure_native_pool()?;
+        if let Err(e) = self.ensure_native_fallback_storage() {
+            sb_warn!("renderer", "image de repli de stockage : {e}");
+        }
         let info = &self.native_cs[&cmd.pipeline_id];
         let mut temp = NativeTemp::default();
         let set = match self.native_bind_resources(pool, info, &[&cmd.cs], &mut temp) {
@@ -1523,6 +1750,7 @@ mod tests {
                     NativeBinding::Buffer(vec![0u8; 512]),
                     NativeBinding::Buffer(f32s(&[3.0, 0.0, 0.0, 0.0])),
                 ],
+                ..Default::default()
             },
         };
         let out = r.dispatch_native(&cmd).unwrap();
@@ -1610,6 +1838,7 @@ mod tests {
                         image_id: self.img,
                         swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
                     }],
+                    ..Default::default()
                 },
             };
             let out = self.r.dispatch_native_ex(&cmd).unwrap();
@@ -1835,9 +2064,11 @@ mod tests {
             instance_count: 1,
             first_vertex: 0,
             first_instance: 0,
+            indexed: None,
             vs: NativeStageState {
                 user_data: vec![0, 0],
                 bindings: vec![NativeBinding::Buffer(vb)],
+                ..Default::default()
             },
             ps: NativeStageState {
                 user_data: ps_user,
@@ -1848,6 +2079,7 @@ mod tests {
                     },
                     NativeBinding::Sampler(NativeSamplerDesc::default()),
                 ],
+                ..Default::default()
             },
         };
         r.execute_commands(&[

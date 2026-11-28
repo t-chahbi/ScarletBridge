@@ -34,9 +34,9 @@ use sb_gpu::renderer::{
 /// Nombre de mots user-SGPR transmis à chaque étage.
 pub(crate) const USER_DWORDS: usize = 32;
 /// Taille maximale d'un tampon copié pour une liaison (garde-fou).
-const MAX_BUFFER_COPY: usize = 256 << 20;
-/// Taille maximale d'un tampon pointé par une racine (`Pointer`).
-const MAX_POINTER_COPY: usize = 16 << 20;
+const MAX_BUFFER_COPY: usize = 16 << 20;
+/// Taille maximale d'un tampon pointé par une racine (`Pointer` : CBV/SRV/UAV racine).
+const MAX_POINTER_COPY: usize = 256 << 10;
 
 // ==================== Signature racine ====================
 
@@ -219,9 +219,30 @@ pub(crate) struct NativeListState {
     pub cs: RootBinding,
     pub gfx_pso: Option<(usize, Arc<NativePso>)>,
     pub cs_pso: Option<(usize, Arc<NativePso>)>,
+    /// Vues de Vertex Buffers liées via `IASetVertexBuffers` (table V# implicite `s[0:1]` du VS).
+    pub vb_views: Vec<Option<D3D12VertexBufferView>>,
 }
 
 impl NativeListState {
+    /// Enregistre les vues de Vertex Buffers liées par `IASetVertexBuffers`.
+    pub fn set_vertex_buffers(&mut self, start_slot: u32, views: &[D3D12VertexBufferView]) {
+        let start = start_slot as usize;
+        let end = start.saturating_add(views.len()).min(16);
+        if self.vb_views.len() < end {
+            self.vb_views.resize(end, None);
+        }
+        for (i, v) in views.iter().enumerate() {
+            let slot = start + i;
+            if slot < 16 {
+                self.vb_views[slot] = if v.buffer_location != 0 && v.size_in_bytes > 0 {
+                    Some(*v)
+                } else {
+                    None
+                };
+            }
+        }
+    }
+
     /// Mémorise le PSO courant (`None` si le PSO n'est pas natif : le chemin DXBC reprend la main).
     pub fn note_pso(&mut self, id: usize, is_compute: bool, native: &Option<Arc<NativePso>>) {
         let v = native.as_ref().map(|n| (id, Arc::clone(n)));
@@ -658,7 +679,7 @@ pub(crate) fn discover_root_tables(
     let mut plan: Vec<(usize, u32)> = Vec::new();
     if !inferred.is_empty() {
         // paramètres table du plan réel non utilisés à leur emplacement
-        let free: Vec<usize> = l
+        let mut free: Vec<usize> = l
             .params
             .iter()
             .enumerate()
@@ -668,6 +689,20 @@ pub(crate) fn discover_root_tables(
             })
             .map(|(i, _)| i)
             .collect();
+        // Sur Xbox Series X / RDNA 2, un Vertex Shader reçoit la table V# des Vertex Buffers en
+        // `s[0:1]` (hors signature racine) et la première table de la signature racine en `s[8:9]`.
+        // Si `s[0:1]` est utilisé en plus d'une table inférée, libérer les paramètres table de la
+        // signature racine pour associer les tables inférées (ex. `s[8:9]`).
+        if meta.stage == NativeStage::Vertex
+            && inferred.len() > free.len()
+            && used_slots.contains(&0)
+        {
+            for (i, (k, _)) in l.params.iter().enumerate() {
+                if *k == RootParamKind::Table && !free.contains(&i) {
+                    free.push(i);
+                }
+            }
+        }
         if inferred.len() > free.len() {
             return Err(format!(
                 "plan user-SGPR : le shader utilise {} table(s) de descripteurs aux user-SGPR {inferred:?} (hors plan de la signature racine, tables du plan : {declared:?}) mais la signature n'a que {} paramètre(s) table libre(s) ({} au total) : association impossible",
@@ -722,7 +757,7 @@ pub(crate) fn discover_root_tables(
                 )
             })
             .collect();
-        sb_warn!(
+        sb_debug!(
             CHANNEL,
             "FSPX Compute : plan user-SGPR déduit de l'usage (le shader charge ses descripteurs depuis des paires hors plan de la signature racine, tables du plan {declared:?}) : {}",
             desc.join(", ")
@@ -818,7 +853,7 @@ pub(crate) fn try_compile_fspx_compute(
     if k6_ptr < 0x1_0000 || !(4..=2 * 1024 * 1024).contains(&k6_sz) {
         return None;
     }
-    let k6 = sb_loader::trampoline::peek_memory(k6_ptr, k6_sz);
+    let k6 = sb_loader::trampoline::read_mapped_memory(k6_ptr, k6_sz);
     if k6.len() != k6_sz {
         return None;
     }
@@ -921,41 +956,357 @@ pub(crate) fn try_compile_fspx_compute(
     }
 }
 
+/// Détecte la taille de vague (32 ou 64) d'un shader RDNA 2 depuis ses opérations `EXEC`.
+fn detect_wave_size(insts: &[Decoded]) -> u32 {
+    for d in insts {
+        let name = d.inst.name;
+        if name.ends_with("_saveexec_b64") || name.ends_with("_wrexec_b64") || name == "s_wqm_b64" {
+            return 64;
+        }
+        if name.ends_with("_b64")
+            && d.inst
+                .operands
+                .iter()
+                .any(|o| matches!(o.src, Src::ExecLo) && o.width >= 2)
+        {
+            return 64;
+        }
+    }
+    32
+}
+
+/// Détermine le plus haut user-SGPR lu avant toute écriture dans `insts` (jusqu'à `USER_DWORDS`).
+fn infer_max_user_sgpr(insts: &[Decoded]) -> u32 {
+    let mut written = [false; USER_DWORDS];
+    let mut max_sgpr = 2u32;
+    for d in insts {
+        let n_dst = usize::from(d.inst.n_dst);
+        for op in d.inst.operands.iter().skip(n_dst) {
+            if let Src::Sgpr(s) = op.src {
+                let w = usize::from(op.width.max(1));
+                for k in 0..w {
+                    let idx = usize::from(s) + k;
+                    if idx < USER_DWORDS && !written[idx] {
+                        max_sgpr = max_sgpr.max((idx + 1) as u32);
+                    }
+                }
+            }
+        }
+        for op in d.inst.operands.iter().take(n_dst) {
+            if let Src::Sgpr(s) = op.src {
+                let w = usize::from(op.width.max(1));
+                for k in 0..w {
+                    let idx = usize::from(s) + k;
+                    if idx < USER_DWORDS {
+                        written[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+    max_sgpr.min(USER_DWORDS as u32)
+}
+
+/// Déduit l'étage graphique (`Vertex` ou `Pixel`) d'un programme RDNA 2 décodé en inspectant ses
+/// instructions `EXP` (`pos*`/`param*` = VS, `mrt*`/`null` = PS) et `VINTRP` (= PS).
+fn classify_fspx_gfx_stage(insts: &[Decoded]) -> Option<NativeStage> {
+    let mut is_vs = false;
+    let mut is_ps = false;
+    for d in insts {
+        match d.inst.encoding {
+            Encoding::Vintrp => is_ps = true,
+            Encoding::Exp => {
+                let t = d.inst.mods.target;
+                if (12..=15).contains(&t) || (32..=63).contains(&t) {
+                    is_vs = true;
+                } else if t <= 9 {
+                    is_ps = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    match (is_vs, is_ps) {
+        (true, false) => Some(NativeStage::Vertex),
+        (false, true) => Some(NativeStage::Pixel),
+        _ => None,
+    }
+}
+
+/// Tente de compiler un descripteur FSPX Graphique (`DeserializeGraphicsPipelineStateX`, slot 57)
+/// vers un vrai `VkPipeline` graphique Vulkan natif RDNA 2 (VS + PS).
+///
+/// Disposition observée des blocs FSPX graphiques :
+/// - `+0x00` : `ID3D12RootSignature*`
+/// - `+0x08/+0x10` : bloc d'état matériel (`ptr`, `size`)
+/// - paires suivantes `(ptr, size)` à `+0x18`, `+0x28`, `+0x38`, `+0x48`, `+0x58`, `+0x68` :
+///   métadonnées d'étage et blobs ISA RDNA 2 alignés (typiquement `+0x28` = VS, `+0x48` = PS).
+pub(crate) fn try_compile_fspx_graphics(
+    dev: &D3D12DeviceObject,
+    desc_addr: usize,
+) -> Result<(usize, Arc<NativePso>), Option<String>> {
+    if desc_addr < 0x1_0000 {
+        return Err(None);
+    }
+    let hdr = sb_loader::trampoline::peek_memory(desc_addr, 0x78);
+    if hdr.len() < 0x58 {
+        return Err(None);
+    }
+    let rd64 = |o: usize| -> usize {
+        if o + 8 > hdr.len() {
+            return 0;
+        }
+        u64::from_le_bytes([
+            hdr[o],
+            hdr[o + 1],
+            hdr[o + 2],
+            hdr[o + 3],
+            hdr[o + 4],
+            hdr[o + 5],
+            hdr[o + 6],
+            hdr[o + 7],
+        ]) as usize
+    };
+    let rs_ptr = rd64(0x00);
+    let layout = if d3d_known_object_name(rs_ptr) == Some("ID3D12RootSignature") {
+        // SAFETY: `rs_ptr` validé comme `D3D12RootSigObject` créé par le bridge.
+        unsafe { (*(rs_ptr as *const D3D12RootSigObject)).layout.clone() }
+    } else {
+        None
+    };
+
+    // Extrait les blobs ISA candidats : paire 1 à `+0x28/+0x30` et paire 2 à `+0x48/+0x50`
+    // (et si absents, scanne les paires `(ptr, size)` alignées 256 octets dans `+0x18..+0x78`).
+    let mut raw_stages: Vec<(usize, Vec<u8>)> = Vec::new();
+    for off in [0x28usize, 0x48usize] {
+        let p = rd64(off);
+        let sz = rd64(off + 8);
+        if p >= 0x1_0000 && (4..=2 * 1024 * 1024).contains(&sz) && sz.is_multiple_of(4) {
+            let bytes = sb_loader::trampoline::read_mapped_memory(p, sz);
+            if bytes.len() == sz {
+                raw_stages.push((off, bytes));
+            }
+        }
+    }
+    if raw_stages.len() < 2 {
+        return Err(Some(format!(
+            "stages incomplets ({} blob(s) ISA trouvés à +0x28/+0x48)",
+            raw_stages.len()
+        )));
+    }
+
+    let result: Result<(usize, Arc<NativePso>, usize, usize, usize), String> = (|| {
+        let mut vs_pair: Option<(Vec<u32>, Vec<Decoded>)> = None;
+        let mut ps_pair: Option<(Vec<u32>, Vec<Decoded>)> = None;
+        let mut fallback: Vec<(Vec<u32>, Vec<Decoded>)> = Vec::new();
+
+        for (off, raw) in &raw_stages {
+            let code = extract_rdna2_code_words(raw)
+                .map_err(|e| format!("bloc +{off:#x} ({}o) : {e}", raw.len()))?;
+            let insts = decode_stream(&code, WaveSize::W32)
+                .map_err(|e| format!("decode_stream(+{off:#x}) : {e}"))?;
+            match classify_fspx_gfx_stage(&insts) {
+                Some(NativeStage::Vertex) if vs_pair.is_none() => vs_pair = Some((code, insts)),
+                Some(NativeStage::Pixel) if ps_pair.is_none() => ps_pair = Some((code, insts)),
+                _ => fallback.push((code, insts)),
+            }
+        }
+        let mut fb = fallback.into_iter();
+        let (vs_code, vs_insts) = vs_pair
+            .or_else(|| fb.next())
+            .ok_or_else(|| "aucun étage VS décodé".to_string())?;
+        let (ps_code, ps_insts) = ps_pair
+            .or_else(|| fb.next())
+            .ok_or_else(|| "aucun étage PS décodé".to_string())?;
+
+        let vs_wave = detect_wave_size(&vs_insts);
+        let (vs_sgprs, vs_res) = infer_compute_resources(&vs_insts, layout.as_deref());
+        let mut vs_meta = NativeShaderMeta::new(NativeStage::Vertex, vs_wave);
+        vs_meta.num_user_sgprs = vs_sgprs
+            .max(infer_max_user_sgpr(&vs_insts))
+            .min(USER_DWORDS as u32);
+        vs_meta.num_input_vgprs = 2; // v0 = VertexIndex, v1 = InstanceIndex
+        vs_meta.resources = vs_res;
+        let vs_plan = discover_root_tables(&mut vs_meta, &vs_code, layout.as_deref())
+            .map_err(|e| format!("VS tables : {e}"))?;
+
+        let ps_wave = detect_wave_size(&ps_insts);
+        let (ps_sgprs, ps_res) = infer_compute_resources(&ps_insts, layout.as_deref());
+        let mut ps_meta = NativeShaderMeta::new(NativeStage::Pixel, ps_wave);
+        ps_meta.num_user_sgprs = ps_sgprs
+            .max(infer_max_user_sgpr(&ps_insts))
+            .min(USER_DWORDS as u32);
+        ps_meta.num_input_vgprs = 6; // v0..v1 bary, v2..v5 FragCoord
+        ps_meta.resources = ps_res;
+        let ps_plan = discover_root_tables(&mut ps_meta, &ps_code, layout.as_deref())
+            .map_err(|e| format!("PS tables : {e}"))?;
+
+        let mut user_plan = vs_plan;
+        for entry in ps_plan {
+            if !user_plan.contains(&entry) {
+                user_plan.push(entry);
+            }
+        }
+
+        let vs_words = vs_code.len();
+        let ps_words = ps_code.len();
+        let n_res = vs_meta.resources.len() + ps_meta.resources.len();
+
+        let vs_sbr2 = NativeShader {
+            meta: vs_meta.clone(),
+            code: vs_code,
+        }
+        .to_bytes();
+        let ps_sbr2 = NativeShader {
+            meta: ps_meta.clone(),
+            code: ps_code,
+        }
+        .to_bytes();
+
+        let mut renderer = dev.shared.renderer.lock();
+        let fspx_cfg = GraphicsPipelineConfig {
+            depth_test: false,
+            depth_write: false,
+            ..GraphicsPipelineConfig::default()
+        };
+        let id = renderer
+            .create_native_graphics_pipeline(&vs_sbr2, &ps_sbr2, &fspx_cfg)
+            .map_err(|e| format!("Vulkan/SPIR-V : {e}"))?;
+        Ok((
+            id,
+            Arc::new(NativePso {
+                stages: vec![vs_meta, ps_meta],
+                user_plan,
+            }),
+            vs_words,
+            ps_words,
+            n_res,
+        ))
+    })();
+
+    static LOGGED_OK: AtomicU32 = AtomicU32::new(0);
+    static LOGGED_ERR: AtomicU32 = AtomicU32::new(0);
+    match result {
+        Ok((id, native, vs_words, ps_words, n_res)) => {
+            if LOGGED_OK.fetch_add(1, Ordering::Relaxed) < 5 {
+                sb_info!(
+                    CHANNEL,
+                    "FSPX Graphics -> VkPipeline #{id} compilé nativement (VS={vs_words} mots, PS={ps_words} mots, {n_res} ressources)"
+                );
+            } else {
+                sb_debug!(
+                    CHANNEL,
+                    "FSPX Graphics -> VkPipeline #{id} (VS={vs_words} mots, PS={ps_words} mots, {n_res} ressources)"
+                );
+            }
+            Ok((id, native))
+        }
+        Err(reason) => {
+            let err_idx = LOGGED_ERR.fetch_add(1, Ordering::Relaxed);
+            if err_idx < 12 {
+                let s0_w = bytes_prefix_u32(&raw_stages[0].1, 8);
+                let s1_w = bytes_prefix_u32(&raw_stages[1].1, 8);
+                sb_info!(
+                    CHANNEL,
+                    "FSPX Graphics repli non-natif (rs={rs_ptr:#x}, layout={}, s0={}o:{s0_w:x?}, s1={}o:{s1_w:x?}) : {reason}",
+                    layout.is_some(),
+                    raw_stages[0].1.len(),
+                    raw_stages[1].1.len(),
+                );
+                if err_idx < 4 && std::env::var("SB_DISASM_FSPX").ok().as_deref() == Some("1") {
+                    for (si, (off, raw)) in raw_stages.iter().enumerate() {
+                        if let Ok(w) = extract_rdna2_code_words(raw)
+                            && let Ok(txt) = sb_gpu::rdna2::disassemble_stream(&w, WaveSize::W32)
+                        {
+                            sb_info!(
+                                CHANNEL,
+                                "=== FSPX GFX #{err_idx} stage{si} (+{off:#x}, {} mots) ===\n{txt}",
+                                w.len()
+                            );
+                        }
+                    }
+                }
+            } else {
+                sb_debug!(CHANNEL, "FSPX Graphics repli non-natif : {reason}");
+            }
+            Err(Some(reason))
+        }
+    }
+}
+
 // ==================== Lecture de mémoire contrôlée ====================
 
-/// Plage `(base, longueur)` de la ressource du bridge contenant `addr`.
+/// Plage `(base, longueur)` de la ressource du bridge (ou réservation XMem) contenant `addr`.
 fn owning_range(addr: usize) -> Option<(usize, usize)> {
-    ALLOCATED_BUFFER_SIZES
+    if let Some(hit) = ALLOCATED_BUFFER_SIZES
         .lock()
         .iter()
         .find(|&(&b, &l)| addr >= b && addr - b < l)
         .map(|(&b, &l)| (b, l))
+    {
+        return Some(hit);
+    }
+    crate::gdk_xs::xmem_owning_range(addr)
 }
 
-/// Copie `len` octets à `addr` s'ils sont entièrement dans une ressource du bridge.
+/// Copie `len` octets à `addr` depuis une ressource du bridge ou une réservation `XMem`.
 fn read_bytes(addr: usize, len: usize) -> Option<Vec<u8>> {
-    let (base, total) = owning_range(addr)?;
-    if len == 0 || addr - base + len > total {
+    if len == 0 || addr < 0x1_0000 {
         return None;
     }
-    // SAFETY: `addr..addr+len` est inclus dans la mémoire d'une ressource du bridge (vérifié).
-    Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec())
+    if ALLOCATED_BUFFER_SIZES
+        .lock()
+        .iter()
+        .any(|(&b, &l)| addr >= b && (addr - b).saturating_add(len) <= l)
+    {
+        // SAFETY: `addr..addr+len` est inclus dans la mémoire d'une ressource du bridge (vérifié).
+        return Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec());
+    }
+    let (base, total) = crate::gdk_xs::xmem_owning_range(addr)?;
+    if addr - base + len > total {
+        return None;
+    }
+    let mapped = sb_loader::trampoline::read_mapped_memory(addr, len);
+    if mapped.is_empty() {
+        None
+    } else {
+        Some(mapped)
+    }
 }
 
-/// Lit `n` dwords d'un descripteur s'ils sont dans un tas de descripteurs du bridge.
+/// Lit `n` dwords d'un descripteur dans un tas de descripteurs du bridge ou une région `XMem`.
 fn read_desc_words(addr: usize, n: usize) -> Option<Vec<u32>> {
     let bytes = n * 4;
+    if bytes == 0 || addr < 0x1_0000 {
+        return None;
+    }
     let known = DESC_HEAP_RANGES
         .lock()
         .iter()
         .any(|&(b, l)| addr >= b && l >= bytes && addr - b <= l - bytes);
-    if !known {
+    if known {
+        let mut out = vec![0u32; n];
+        // SAFETY: `addr..addr+bytes` est dans un tas de descripteurs du bridge (mapping RW, vérifié).
+        unsafe {
+            ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr().cast::<u8>(), bytes)
+        };
+        return Some(out);
+    }
+    if !crate::gdk_xs::is_xmem_range(addr, bytes) {
         return None;
     }
-    let mut out = vec![0u32; n];
-    // SAFETY: `addr..addr+bytes` est dans un tas de descripteurs du bridge (mapping RW, vérifié).
-    unsafe { ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr().cast::<u8>(), bytes) };
-    Some(out)
+    let raw = sb_loader::trampoline::peek_memory(addr, bytes);
+    if raw.len() != bytes {
+        return None;
+    }
+    Some(
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect(),
+    )
 }
 
 fn fnv1a(data: &[u8]) -> u64 {
@@ -974,19 +1325,32 @@ fn fnv1a(data: &[u8]) -> u64 {
 /// console explicite des textures n'étant pas documenté, aucune autre disposition n'est devinée.
 pub(crate) fn gfx10_to_vk_format(fmt: u32) -> Option<vk::Format> {
     Some(match fmt {
-        56 => vk::Format::R8G8B8A8_UNORM,
-        130 => vk::Format::R8G8B8A8_SRGB,
-        71 => vk::Format::R16G16B16A16_SFLOAT,
-        77 => vk::Format::R32G32B32A32_SFLOAT,
-        29 => vk::Format::R16G16_SFLOAT,
-        22 => vk::Format::R32_SFLOAT,
+        1 => vk::Format::R8_UNORM,
+        2 => vk::Format::R8_SNORM,
+        5 => vk::Format::R8_UINT,
+        6 => vk::Format::R8_SINT,
+        7 => vk::Format::R16_UNORM,
+        11 => vk::Format::R16_UINT,
+        12 => vk::Format::R16_SINT,
+        13 => vk::Format::R16_SFLOAT,
+        14 => vk::Format::R8G8_UNORM,
+        15 => vk::Format::R8G8_SNORM,
+        18 => vk::Format::R8G8_UINT,
+        19 => vk::Format::R8G8_SINT,
         20 => vk::Format::R32_UINT,
         21 => vk::Format::R32_SINT,
+        22 => vk::Format::R32_SFLOAT,
+        29 => vk::Format::R16G16_SFLOAT,
+        36 => vk::Format::B10G11R11_UFLOAT_PACK32,
+        50 => vk::Format::A2B10G10R10_UNORM_PACK32,
+        56 => vk::Format::R8G8B8A8_UNORM,
         57 => vk::Format::R8G8B8A8_SNORM,
         60 => vk::Format::R8G8B8A8_UINT,
         61 => vk::Format::R8G8B8A8_SINT,
         64 => vk::Format::R32G32_SFLOAT,
-        13 => vk::Format::R16_SFLOAT,
+        71 => vk::Format::R16G16B16A16_SFLOAT,
+        77 => vk::Format::R32G32B32A32_SFLOAT,
+        130 => vk::Format::R8G8B8A8_SRGB,
         _ => return None,
     })
 }
@@ -1097,6 +1461,8 @@ pub(crate) struct ResolveCtx<'a> {
     pub pending: &'a mut Vec<RenderCommand>,
     pub descs: &'a HashMap<usize, DescriptorBinding>,
     pub images: &'a ImageCache,
+    /// Table `adresse_256B -> clé OffscreenTarget` pour le render-to-texture GPU→GPU.
+    pub rt_addrs: &'a HashMap<usize, u64>,
 }
 
 /// Étage résolu + régions mémoire des tampons (pour la recopie sortante d'un dispatch).
@@ -1139,7 +1505,13 @@ fn resolve_image(
         return unbound;
     };
     let Some(img) = decode_image(&w8) else {
-        sb_warn!(CHANNEL, "Rdna2Native : T# invalide, image de repli liée");
+        static LOGGED_INV_T: AtomicU32 = AtomicU32::new(0);
+        if LOGGED_INV_T.fetch_add(1, Ordering::Relaxed) < 6 {
+            sb_warn!(
+                CHANNEL,
+                "Rdna2Native : T# invalide (handle={handle:x?}, w8={w8:08x?}), image de repli liée"
+            );
+        }
         return unbound;
     };
     let Some(fmt) = gfx10_to_vk_format(img.format) else {
@@ -1185,6 +1557,51 @@ fn resolve_image(
     let need = (w as usize) * (h as usize) * (depth as usize) * bpp as usize;
     let taddr = img.address as usize;
 
+    // 0. Render-to-Texture GPU→GPU : si ce T# pointe vers une cible de rendu offscreen déjà
+    //    rendue par Vulkan, snapshot direct en VRAM (aucune relecture CPU ni image noire).
+    let rt_key_candidate: Option<u64> = handle
+        .and_then(|h| ctx.descs.get(&h).copied())
+        .and_then(|b| match b {
+            DescriptorBinding::SrvTexture { resource_ptr } if resource_ptr != 0 => {
+                Some(resource_ptr as u64)
+            }
+            _ => None,
+        })
+        .filter(|&k| ctx.renderer.has_offscreen_target(k))
+        .or_else(|| {
+            ctx.rt_addrs
+                .get(&(taddr & !0xFF))
+                .copied()
+                .filter(|&k| ctx.renderer.has_offscreen_target(k))
+        });
+    if let Some(rt_key) = rt_key_candidate {
+        if !ctx.pending.is_empty() {
+            if let Err(e) = ctx.renderer.execute_commands(ctx.pending) {
+                sb_warn!(
+                    CHANNEL,
+                    "Rdna2Native : exécution anticipée RT->SRV échouée : {e}"
+                );
+            }
+            ctx.pending.clear();
+        }
+        if let Ok(Some(image_id)) = ctx.renderer.snapshot_offscreen_target(rt_key) {
+            static LOGGED_RT_SRV: AtomicU32 = AtomicU32::new(0);
+            if LOGGED_RT_SRV.fetch_add(1, Ordering::Relaxed) < 6 {
+                sb_info!(
+                    CHANNEL,
+                    "Rdna2Native : Render-to-Texture GPU→GPU RT {rt_key:#x} -> NativeImage #{image_id}"
+                );
+            }
+            return (
+                NativeBinding::Image {
+                    image_id,
+                    swizzle: swizzle_to_vk(img.swizzle),
+                },
+                None,
+            );
+        }
+    }
+
     // 1. Ressource via la table `descriptors` (handle -> SRV), recoupée avec l'adresse du T#.
     let mut found: Option<(usize, Option<usize>)> = None;
     if let Some(h) = handle
@@ -1217,6 +1634,10 @@ fn resolve_image(
         }
         found = hits.first().map(|&b| (b, None));
     }
+    // 3. Sinon : mémoire unifiée console (`XMem` / `VirtualAlloc` / tas invité lisible).
+    if found.is_none() && taddr >= 0x1_0000 && crate::gdk_xs::xmem_owning_range(taddr).is_some() {
+        found = Some((taddr, None));
+    }
     let Some((base, res_ptr)) = found else {
         sb_warn!(
             CHANNEL,
@@ -1234,7 +1655,7 @@ fn resolve_image(
             data = detile_from_resource(res).filter(|d| d.len() >= need);
         }
     }
-    let data = match data.or_else(|| read_bytes(base, need)) {
+    let data = match data.or_else(|| read_bytes(base, need).filter(|d| d.len() >= need)) {
         Some(d) => d[..need].to_vec(),
         None => {
             sb_warn!(
@@ -1298,8 +1719,12 @@ fn resolve_image(
     )
 }
 
-/// Copie les octets d'un tampon `[addr, addr + size)` borné à sa ressource propriétaire.
+/// Copie les octets d'un tampon `[addr, addr + size)` borné à sa ressource propriétaire ou région `XMem`.
 fn buffer_binding(addr: usize, size: usize) -> (NativeBinding, Option<(usize, Vec<u8>)>) {
+    let want = size.min(MAX_BUFFER_COPY);
+    if want == 0 || addr < 0x1_0000 {
+        return (NativeBinding::Unbound, None);
+    }
     let Some((base, total)) = owning_range(addr) else {
         sb_warn!(
             CHANNEL,
@@ -1308,14 +1733,14 @@ fn buffer_binding(addr: usize, size: usize) -> (NativeBinding, Option<(usize, Ve
         return (NativeBinding::Unbound, None);
     };
     let avail = base + total - addr;
-    let len = size.min(avail);
-    if len < size {
+    let len = want.min(avail);
+    if len < want {
         sb_warn!(
             CHANNEL,
-            "Rdna2Native : V# de {size} octets borné à {len} (fin de ressource)"
+            "Rdna2Native : V# de {want} octets borné à {len} (fin de ressource)"
         );
     }
-    match read_bytes(addr, len.min(MAX_BUFFER_COPY)) {
+    match read_bytes(addr, len) {
         Some(bytes) => (NativeBinding::Buffer(bytes.clone()), Some((addr, bytes))),
         None => (NativeBinding::Unbound, None),
     }
@@ -1327,9 +1752,21 @@ pub(crate) fn resolve_stage(
     meta: &NativeShaderMeta,
     user: &[u32],
 ) -> ResolvedStage {
+    resolve_stage_with_vbs(ctx, meta, user, None)
+}
+
+/// Résout toutes les ressources d'un étage, avec prise en charge de la table V# implicite
+/// `s[0:1]` issue de `IASetVertexBuffers` pour les Vertex Shaders Xbox Series X.
+pub(crate) fn resolve_stage_with_vbs(
+    ctx: &mut ResolveCtx<'_>,
+    meta: &NativeShaderMeta,
+    user: &[u32],
+    vb_views: Option<&[Option<D3D12VertexBufferView>]>,
+) -> ResolvedStage {
     let mut state = NativeStageState {
         user_data: user.to_vec(),
         bindings: Vec::with_capacity(meta.resources.len()),
+        buffer_strides: Vec::with_capacity(meta.resources.len()),
     };
     let mut buffers = Vec::with_capacity(meta.resources.len());
     let mut images: Vec<Option<ImageRegion>> = Vec::with_capacity(meta.resources.len());
@@ -1348,6 +1785,27 @@ pub(crate) fn resolve_stage(
                 }
             };
             state.bindings.push(b);
+            state.buffer_strides.push(0);
+            buffers.push(region);
+            images.push(None);
+            continue;
+        }
+        // Table V# implicite `s[0:1]` pour les Vertex Shaders Xbox Series X (`IASetVertexBuffers`) :
+        // prioritaire si un Vertex Buffer valide a été lié à ce slot.
+        if meta.stage == NativeStage::Vertex
+            && matches!(res.kind, NativeResourceKind::Buffer { .. })
+            && let NativeResourceLoc::Table {
+                table_sgpr: 0,
+                byte_offset,
+            } = res.loc
+            && let Some(Some(vb)) = vb_views.and_then(|v| v.get((byte_offset / 16) as usize))
+            && vb.buffer_location >= 0x1_0000
+            && vb.size_in_bytes > 0
+        {
+            let (b, region) =
+                buffer_binding(vb.buffer_location as usize, vb.size_in_bytes as usize);
+            state.bindings.push(b);
+            state.buffer_strides.push(vb.stride_in_bytes);
             buffers.push(region);
             images.push(None);
             continue;
@@ -1381,13 +1839,14 @@ pub(crate) fn resolve_stage(
                 "Rdna2Native : descripteur illisible (table non liée ou hors des tas du bridge)"
             );
             state.bindings.push(NativeBinding::Unbound);
+            state.buffer_strides.push(0);
             buffers.push(None);
             images.push(None);
             continue;
         };
         match res.kind {
             NativeResourceKind::Buffer { .. } => {
-                let (b, region) = match <[u32; 4]>::try_from(words.as_slice())
+                let (b, region, stride) = match <[u32; 4]>::try_from(words.as_slice())
                     .ok()
                     .and_then(|w| decode_buffer(&w))
                 {
@@ -1397,20 +1856,23 @@ pub(crate) fn resolve_stage(
                         } else {
                             (v.stride as usize).saturating_mul(v.num_records as usize)
                         };
-                        buffer_binding(v.address as usize, size)
+                        let (b, reg) = buffer_binding(v.address as usize, size);
+                        (b, reg, v.stride)
                     }
                     None => {
                         sb_warn!(CHANNEL, "Rdna2Native : V# invalide");
-                        (NativeBinding::Unbound, None)
+                        (NativeBinding::Unbound, None, 0)
                     }
                 };
                 state.bindings.push(b);
+                state.buffer_strides.push(stride);
                 buffers.push(region);
                 images.push(None);
             }
             NativeResourceKind::Image => {
                 let (b, region) = resolve_image(ctx, &words, handle);
                 state.bindings.push(b);
+                state.buffer_strides.push(0);
                 buffers.push(None);
                 images.push(region);
             }
@@ -1419,6 +1881,7 @@ pub(crate) fn resolve_stage(
                     .map(|w| NativeBinding::Sampler(sampler_to_vk(&w)))
                     .unwrap_or(NativeBinding::Unbound);
                 state.bindings.push(b);
+                state.buffer_strides.push(0);
                 buffers.push(None);
                 images.push(None);
             }
@@ -1435,6 +1898,7 @@ pub(crate) fn resolve_stage(
 pub(crate) fn draw_cmd(
     pipeline_id: usize,
     counts: (u32, u32, u32, u32),
+    indexed: Option<(u32, i32)>,
     vs: ResolvedStage,
     ps: ResolvedStage,
 ) -> RenderCommand {
@@ -1444,6 +1908,7 @@ pub(crate) fn draw_cmd(
         instance_count: counts.1,
         first_vertex: counts.2,
         first_instance: counts.3,
+        indexed,
         vs: vs.state,
         ps: ps.state,
     }))
@@ -1508,7 +1973,14 @@ pub(crate) fn run_dispatch(
                 }
             }
         }
-        Err(e) => sb_warn!(CHANNEL, "Dispatch natif échoué : {e}"),
+        Err(e) => {
+            static LOGGED_DISP_ERR: AtomicU32 = AtomicU32::new(0);
+            if LOGGED_DISP_ERR.fetch_add(1, Ordering::Relaxed) < 3 {
+                sb_warn!(CHANNEL, "Dispatch natif échoué : {e}");
+            } else {
+                sb_debug!(CHANNEL, "Dispatch natif échoué : {e}");
+            }
+        }
     }
 }
 

@@ -118,7 +118,23 @@ extern "C" fn fault_handler(
         let loc = module_manager()
             .describe_address(bp)
             .unwrap_or_else(|| "<hors image>".to_string());
-        let mut msg = format!("\n[SB][trace] point d'arrêt {bp:#018x} ({loc}) rsp={rsp:#018x} :\n");
+        let mut msg = format!(
+            "\n[SB][trace] point d'arrêt {bp:#018x} ({loc}) rsp={rsp:#018x} rcx={rcx:#x} rdx={rdx:#x} r8={r8:#x} r9={r9:#x} :\n"
+        );
+        if rdx >= 0x10000 {
+            let mem = crate::trampoline::peek_memory(rdx, 96);
+            if !mem.is_empty() {
+                msg.push_str("  [rdx+0x00..0x60]:");
+                for (i, chunk) in mem.as_chunks::<8>().0.iter().enumerate() {
+                    let v = u64::from_le_bytes(*chunk);
+                    if i % 4 == 0 {
+                        msg.push_str(&format!("\n    +{:#04x}:", i * 8));
+                    }
+                    msg.push_str(&format!(" {v:#018x}"));
+                }
+                msg.push('\n');
+            }
+        }
         let ctx = crate::unwind::Context {
             rip: bp as u64,
             rsp: rsp as u64,
@@ -138,6 +154,67 @@ extern "C" fn fault_handler(
         let uc = unsafe { &mut *(ucontext as *mut libc::ucontext_t) };
         uc.uc_mcontext.gregs[libc::REG_RIP as usize] = bp as i64;
         return;
+    }
+
+    // `clflushopt (%rax)` / `clwb (%rax)` (`66 0f ae 30` / `66 0f ae 38`) sur page `---p` :
+    // sur Xbox Series X, le titre flush les lignes de cache sur la fin paddée d'une texture
+    // (ex. plans chroma Bink2) ; sur Linux aucune ligne sale n'existe sur une page non mappée.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if sig == libc::SIGSEGV && !ucontext.is_null() && rip >= 0x10000 {
+        let code = crate::trampoline::peek_memory(rip, 4);
+        if code.len() == 4
+            && code[0] == 0x66
+            && code[1] == 0x0f
+            && code[2] == 0xae
+            && (code[3] == 0x30 || code[3] == 0x38)
+        {
+            // SAFETY: `ucontext` valide dans le handler `SA_SIGINFO` ; on saute l'instruction
+            // de 4 octets `clflushopt/clwb (%rax)`.
+            let uc = unsafe { &mut *(ucontext as *mut libc::ucontext_t) };
+            uc.uc_mcontext.gregs[libc::REG_RIP as usize] = (rip + 4) as i64;
+            return;
+        }
+    }
+
+    // Mode diagnostic `SB_CONTINUE_INT3=1` : ignore les `int3` (`__debugbreak` / assertions
+    // continuables des builds Master) en reprenant à l'instruction suivante (`RIP` pointe déjà
+    // après l'octet `0xCC`).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if sig == libc::SIGTRAP && std::env::var_os("SB_CONTINUE_INT3").as_deref() == Some("1".as_ref())
+    {
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 10 || n.is_multiple_of(100) {
+            let loc = module_manager()
+                .describe_address(rip.saturating_sub(1))
+                .unwrap_or_else(|| "<hors image>".to_string());
+            sb_common::sb_warn!(
+                "seh",
+                "SB_CONTINUE_INT3 #{n} : int3 ignoré à {:#x} ({loc}), reprise à {rip:#x}",
+                rip.saturating_sub(1)
+            );
+        }
+        return;
+    }
+
+    // `clflushopt (%rax)` / `clwb (%rax)` (`66 0f ae 30` / `66 0f ae 38`) sur page `---p` :
+    // sur Xbox Series X, le titre flush les lignes de cache sur la fin paddée d'une texture
+    // (ex. plans chroma Bink2) ; sur Linux aucune ligne sale n'existe sur une page non mappée.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if sig == libc::SIGSEGV && !ucontext.is_null() && rip >= 0x10000 {
+        let code = crate::trampoline::peek_memory(rip, 4);
+        if code.len() == 4
+            && code[0] == 0x66
+            && code[1] == 0x0f
+            && code[2] == 0xae
+            && (code[3] == 0x30 || code[3] == 0x38)
+        {
+            // SAFETY: `ucontext` valide dans le handler `SA_SIGINFO` ; on saute l'instruction
+            // de 4 octets `clflushopt/clwb (%rax)`.
+            let uc = unsafe { &mut *(ucontext as *mut libc::ucontext_t) };
+            uc.uc_mcontext.gregs[libc::REG_RIP as usize] = (rip + 4) as i64;
+            return;
+        }
     }
 
     // Faute dans du code invité : exception SEH (EXCEPTION_RECORD + CONTEXT) dispatchée sur la

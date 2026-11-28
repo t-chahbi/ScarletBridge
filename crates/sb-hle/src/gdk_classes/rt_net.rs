@@ -8,18 +8,18 @@
 #![allow(clippy::too_many_arguments)]
 
 use core::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use sb_common::abi::{HResult, E_FAIL, E_INVALIDARG, S_OK};
+use sb_common::abi::{E_FAIL, E_INVALIDARG, HResult, S_OK};
 use sb_common::ffi_guard;
 
-use super::rt_user::{
-    complete_async, drop_token, guid, new_token, peek_done, qi_fn, read_cstr, read_wstr, singleton,
-    submit_completion, take_done, token_is_live, write_out, E_NETWORK_UNREACHABLE,
-};
 use super::ClassDef;
-use crate::com::{com_add_ref, com_release, vslot, ComHeader, Guid, VtblSlot};
+use super::rt_user::{
+    E_NETWORK_UNREACHABLE, complete_async, drop_token, guid, new_token, peek_done, qi_fn,
+    read_cstr, read_wstr, singleton, submit_completion, take_done, token_is_live, write_out,
+};
+use crate::com::{ComHeader, Guid, VtblSlot, com_add_ref, com_release, vslot};
 use crate::gdk_xs::XAsyncBlock;
 
 const CHANNEL: &str = "gdk_net";
@@ -68,10 +68,10 @@ static OFFLINE_HINT: ConnectivityHint = ConnectivityHint {
 /// `SB_NET_INITIALIZED` pour le diagnostic.
 fn current_hint() -> ConnectivityHint {
     let mut h = OFFLINE_HINT;
-    if let Ok(v) = std::env::var("SB_NET_LEVEL") {
-        if let Ok(lvl) = v.trim().parse::<u32>() {
-            h.connectivity_level = lvl;
-        }
+    if let Ok(v) = std::env::var("SB_NET_LEVEL")
+        && let Ok(lvl) = v.trim().parse::<u32>()
+    {
+        h.connectivity_level = lvl;
     }
     if let Ok(v) = std::env::var("SB_NET_INITIALIZED") {
         h.network_initialized = u8::from(v.trim() != "0");

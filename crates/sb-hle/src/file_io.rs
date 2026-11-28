@@ -184,6 +184,22 @@ pub(crate) fn close_io_handle(handle: usize) -> bool {
     FIND_HANDLES.lock().remove(&handle).is_some()
 }
 
+/// Enregistre un `File` hôte déjà ouvert comme handle Win32 valide dans `FILE_HANDLES` (avec
+/// curseur indépendant initialisé à 0). Utilisé notamment par `IDStorageFileX::GetHandle`.
+pub(crate) fn register_file_handle(file: Arc<File>, path: PathBuf) -> usize {
+    let handle = NEXT_IO_HANDLE.fetch_add(1, Ordering::AcqRel);
+    FILE_HANDLES.write().insert(
+        handle,
+        Arc::new(FileHandleObj {
+            file,
+            path,
+            cursor: Mutex::new(0),
+            iocp: Mutex::new(None),
+        }),
+    );
+    handle
+}
+
 /// Nombre maximal de chemins distincts signalés en avertissement (évite de noyer le journal).
 const MAX_PATH_WARNINGS: usize = 256;
 
@@ -425,6 +441,12 @@ pub(crate) extern "win64" fn ReadFile(
                 *bytes_read = n as u32;
             }
         }
+        sb_trace!(
+            CHANNEL,
+            "ReadFile(h={handle:#x}, path={}, req={bytes_to_read}, got={n}, ov={})",
+            fh.path.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+            !overlapped.is_null()
+        );
         if n == 0 && bytes_to_read > 0 {
             set_last_error(ERROR_HANDLE_EOF);
         } else {
@@ -622,13 +644,14 @@ pub(crate) extern "win64" fn SetFilePointer(
     dist_high: *mut i32,
     move_method: u32,
 ) -> u32 {
-    let high = if dist_high.is_null() {
-        0i64
+    let distance = if dist_high.is_null() {
+        // Sans `lpDistanceToMoveHigh`, Win32 interprète `lDistanceToMove` comme un entier signé 32 bits.
+        i64::from(dist_low)
     } else {
         // SAFETY: `dist_high` non-nul.
-        i64::from(unsafe { *dist_high })
+        let high = i64::from(unsafe { *dist_high });
+        (high << 32) | i64::from(dist_low as u32)
     };
-    let distance = (high << 32) | i64::from(dist_low as u32);
     let mut new_pos = 0i64;
     if SetFilePointerEx(handle, distance, &mut new_pos, move_method) == WIN_FALSE {
         return 0xFFFF_FFFF;
@@ -1063,6 +1086,11 @@ fn open_find_entries(guest_pattern: &str) -> Option<Vec<(String, Metadata)>> {
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    sb_trace!(
+        CHANNEL,
+        "FindFirstFile('{guest_pattern}') -> {} entrée(s)",
+        entries.len()
+    );
     if entries.is_empty() {
         None
     } else {

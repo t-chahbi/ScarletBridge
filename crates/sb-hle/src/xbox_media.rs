@@ -12,6 +12,7 @@ use std::collections::HashMap;
 mod apu;
 mod bink;
 mod mf;
+pub(crate) mod wasapi;
 
 /// Exports par nom, indexés par *stem* de DLL en minuscules sans `.dll` (ex. `"ws2_32"`).
 /// Prioritaires sur les familles historiques ; un stem listé ici est considéré HLE.

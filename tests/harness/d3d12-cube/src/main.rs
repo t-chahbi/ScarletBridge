@@ -683,23 +683,23 @@ mod win_impl {
             ) -> i32 = vtbl_fn(gi, 4);
             let mut reading: *mut c_void = ptr::null_mut();
             assert_eq!(
-                gi_get_reading(gi, 0x20000, ptr::null_mut(), &mut reading),
+                gi_get_reading(gi, 0x40000, ptr::null_mut(), &mut reading),
                 0
             );
             let get_pad: extern "win64" fn(*mut c_void, *mut GameInputGamepadState) -> i32 =
-                vtbl_fn(reading, 14);
+                vtbl_fn(reading, 22);
             let mut pad = GameInputGamepadState::default();
             assert_eq!(get_pad(reading, &mut pad), 1);
 
-            // Sans lancer de rayons côté GPU (`rt=false`, voir `sb-gpu`), le bridge ne prétend plus
-            // réserver de mémoire BVH : tailles nulles, constructions sans effet. L'appel doit
-            // réussir sans planter et laisser la structure de sortie cohérente (zéro).
+            // Sans lancer de rayons côté GPU (`rt=false`, voir `sb-gpu`), le bridge renvoie la
+            // taille minimale alignée DXR (256 octets) pour que les allocateurs GPU (qui rejettent
+            // 0 octet) puissent réserver un tampon valide pour les constructions BVH sans effet.
             let mut bvh_info = D3D12RaytracingPrebuildInfo {
                 result_data_max_size: u64::MAX,
                 ..Default::default()
             };
             XboxBvhGetPrebuildInfo(ptr::null(), &mut bvh_info);
-            assert_eq!(bvh_info.result_data_max_size, 0);
+            assert_eq!(bvh_info.result_data_max_size, 256);
             assert_eq!(ffxFsr2ContextCreate(ptr::null_mut(), ptr::null()), 0);
             assert_eq!(ffxFsr2ContextDestroy(ptr::null_mut()), 0);
             println!(
