@@ -1048,6 +1048,11 @@ pub(crate) fn try_compile_fspx_graphics(
     if desc_addr < 0x1_0000 {
         return Err(None);
     }
+    if std::env::var("SB_NO_NATIVE_GFX").ok().as_deref() == Some("1") {
+        return Err(Some(
+            "pipeline graphique natif désactivé (SB_NO_NATIVE_GFX)".into(),
+        ));
+    }
     let hdr = sb_loader::trampoline::peek_memory(desc_addr, 0x78);
     if hdr.len() < 0x58 {
         return Err(None);
@@ -1152,6 +1157,18 @@ pub(crate) fn try_compile_fspx_graphics(
         let ps_words = ps_code.len();
         let n_res = vs_meta.resources.len() + ps_meta.resources.len();
 
+        if std::env::var("SB_DISASM_FSPX").ok().as_deref() == Some("1") {
+            for (label, code) in [("VS", &vs_code), ("PS", &ps_code)] {
+                if let Ok(txt) = sb_gpu::rdna2::disassemble_stream(code, WaveSize::W32) {
+                    sb_info!(
+                        CHANNEL,
+                        "=== FSPX GFX natif {label} ({} mots) ===\n{txt}",
+                        code.len()
+                    );
+                }
+            }
+        }
+
         let vs_sbr2 = NativeShader {
             meta: vs_meta.clone(),
             code: vs_code,
@@ -1167,6 +1184,9 @@ pub(crate) fn try_compile_fspx_graphics(
         let fspx_cfg = GraphicsPipelineConfig {
             depth_test: false,
             depth_write: false,
+            // L'UI console utilise des z hors [0,1] (triangles plein écran) : sans
+            // désactivation du clip, le triangle est coupé en diagonale.
+            depth_clip: false,
             ..GraphicsPipelineConfig::default()
         };
         let id = renderer
@@ -1622,17 +1642,33 @@ fn resolve_image(
         let mut hits = table
             .iter()
             .filter(|&(&b, &l)| b & !0xFF == taddr || (b..b + l).contains(&taddr))
-            .map(|(&b, _)| b)
+            .map(|(&b, &l)| (b, l))
             .collect::<Vec<_>>();
         hits.sort_unstable();
         if hits.len() > 1 {
-            sb_warn!(
-                CHANNEL,
-                "Rdna2Native : adresse de T# {taddr:#x} ambiguë ({} ressources dans le même bloc de 256 octets)",
-                hits.len()
-            );
+            static LOGGED: AtomicU32 = AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                sb_warn!(
+                    CHANNEL,
+                    "Rdna2Native : adresse de T# {taddr:#x} ambiguë ({} ressources dans le même bloc de 256 octets) ; choix de celle qui couvre {need} octets",
+                    hits.len()
+                );
+            }
         }
-        found = hits.first().map(|&b| (b, None));
+        // Les T# n'ont qu'une granularité de 256 octets : on préfère la ressource qui contient
+        // réellement la texture (`need` octets depuis sa base), puis celle dont la base est la plus
+        // proche de l'adresse du T#, plutôt que la plus basse.
+        let covering = hits
+            .iter()
+            .filter(|&&(b, l)| b >= taddr && l >= need)
+            .min_by_key(|&&(b, _)| b)
+            .or_else(|| {
+                hits.iter()
+                    .filter(|&&(_, l)| l >= need)
+                    .max_by_key(|&&(_, l)| l)
+            })
+            .or_else(|| hits.first());
+        found = covering.map(|&(b, _)| (b, None));
     }
     // 3. Sinon : mémoire unifiée console (`XMem` / `VirtualAlloc` / tas invité lisible).
     if found.is_none() && taddr >= 0x1_0000 && crate::gdk_xs::xmem_owning_range(taddr).is_some() {
@@ -1674,6 +1710,21 @@ fn resolve_image(
         format: fmt.as_raw(),
     };
     let hash = fnv1a(&data);
+    if need >= 1_000_000 && std::env::var_os("SB_TRACE_PLANES").is_some() {
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 24 {
+            let nonzero = data.iter().step_by(97).filter(|&&b| b != 0).count();
+            let sum: u64 = data.iter().step_by(97).map(|&b| u64::from(b)).sum();
+            sb_info!(
+                CHANNEL,
+                "[PLANES] T# {w}x{h}x{depth} fmt={:?} base={base:#x} hash={hash:#x} non-nuls(échantillon)={nonzero}/{} moyenne={} head={:02x?}",
+                fmt,
+                data.len().div_ceil(97),
+                sum / (data.len().div_ceil(97) as u64).max(1),
+                &data[..16.min(data.len())]
+            );
+        }
+    }
     let mut cache = ctx.images.lock();
     let id = match cache.get(&key).copied() {
         Some(c) if c.hash == hash => c.id,
@@ -1723,6 +1774,14 @@ fn resolve_image(
 fn buffer_binding(addr: usize, size: usize) -> (NativeBinding, Option<(usize, Vec<u8>)>) {
     let want = size.min(MAX_BUFFER_COPY);
     if want == 0 || addr < 0x1_0000 {
+        // V# nulle (adresse 0, taille 0) : descripteur volontairement vide, rien à signaler.
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        if size != 0 && LOGGED.fetch_add(1, Ordering::Relaxed) < 6 {
+            sb_warn!(
+                CHANNEL,
+                "Rdna2Native : V# non liée (adresse {addr:#x}, taille {size} octets)"
+            );
+        }
         return (NativeBinding::Unbound, None);
     }
     let Some((base, total)) = owning_range(addr) else {
@@ -1742,7 +1801,16 @@ fn buffer_binding(addr: usize, size: usize) -> (NativeBinding, Option<(usize, Ve
     }
     match read_bytes(addr, len) {
         Some(bytes) => (NativeBinding::Buffer(bytes.clone()), Some((addr, bytes))),
-        None => (NativeBinding::Unbound, None),
+        None => {
+            static LOGGED: AtomicU32 = AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 6 {
+                sb_warn!(
+                    CHANNEL,
+                    "Rdna2Native : V# {addr:#x} illisible ({len} octets, plage {base:#x}+{total:#x})"
+                );
+            }
+            (NativeBinding::Unbound, None)
+        }
     }
 }
 

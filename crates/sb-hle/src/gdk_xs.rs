@@ -3304,10 +3304,16 @@ mod gameinput_tests {
         DEVICE_CALLBACK_DEVICE.store(device as usize, Ordering::SeqCst);
     }
 
-    /// L'énumération bloquante livre immédiatement l'appareil déjà présent
-    /// (sans cela, le titre ne démarre jamais sa boucle d'entrée).
+    /// L'énumération livre l'appareil déjà présent (sans cela, le titre ne
+    /// démarre jamais sa boucle d'entrée). Le HLE retarde la livraison pour ne
+    /// pas perturber le boot ; le test force ce délai à zéro.
     #[test]
     fn device_callback_reports_existing_devices() {
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock();
+        let old_delay = std::env::var_os("SB_GI_DEVICE_DELAY_MS");
+        // SAFETY: test sérialisé par `ENV_LOCK` ; aucun autre test ne lit cette variable.
+        unsafe { std::env::set_var("SB_GI_DEVICE_DELAY_MS", "0") };
         for kind in [GAMEINPUT_KIND_GAMEPAD, GAMEINPUT_KIND_KEYBOARD] {
             let before = DEVICE_CALLBACK_HITS.load(Ordering::SeqCst);
             let mut token = 0u64;
@@ -3329,6 +3335,13 @@ mod gameinput_tests {
                 GAMEINPUT_DEVICE_CONNECTED
             );
             assert_ne!(DEVICE_CALLBACK_DEVICE.load(Ordering::SeqCst), 0);
+        }
+        // SAFETY: restaure la variable d'environnement du processus.
+        unsafe {
+            match old_delay {
+                Some(v) => std::env::set_var("SB_GI_DEVICE_DELAY_MS", v),
+                None => std::env::remove_var("SB_GI_DEVICE_DELAY_MS"),
+            }
         }
         // Aucune énumération demandée : pas de rappel.
         let before = DEVICE_CALLBACK_HITS.load(Ordering::SeqCst);

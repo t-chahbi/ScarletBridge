@@ -1635,7 +1635,7 @@ mod tests {
         let mut id = [0xffu8; DEVICE_ID_SIZE];
         assert_eq!(fr(o, &mut *b, core::ptr::null_mut()), E_INVALIDARG);
         assert_eq!(fr(o, &mut *b, id.as_mut_ptr()), S_OK);
-        assert!(id.iter().all(|&x| x == 0));
+        assert_eq!(id, crate::gdk_xs::GI_GAMEPAD_DEVICE_ID);
     }
 
     #[test]

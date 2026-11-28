@@ -704,6 +704,27 @@ extern "win64" fn xg_get_resource_layout(
         }
         let mut tmp = XgResourceLayout::default();
         l.fill_layout(&mut tmp);
+        if std::env::var_os("SB_TRACE_PLANES").is_some()
+            && tmp.plane[0].mip_layout[0].pitch_bytes >= 1920
+        {
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                let m = &tmp.plane[0].mip_layout[0];
+                sb_info!(
+                    XG_CHANNEL,
+                    "[XG] GetResourceLayout : total={:#x} mips={} plane_bpe={} mip0{{size={:#x} off={:#x} pitch_px={} pitch_bytes={} w={} h={}}}",
+                    tmp.size_bytes,
+                    tmp.mip_levels,
+                    tmp.plane[0].bytes_per_element,
+                    m.size_bytes,
+                    m.offset_bytes,
+                    m.pitch_pixels,
+                    m.pitch_bytes,
+                    m.padded_width_elements,
+                    m.padded_height_elements
+                );
+            }
+        }
         // SAFETY: `out` non-nul (structure de sortie de l'appelant).
         unsafe { ptr::write_unaligned(out, tmp) };
         S_OK

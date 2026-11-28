@@ -4258,7 +4258,9 @@ extern "win64" fn queue_execute_command_lists(
 
         let bink_ready = trace_bink_enabled() && BINK_TRACKED.lock().len() >= 10;
         static BINK_FRAMES_TRACED: AtomicU32 = AtomicU32::new(0);
-        let trace_frame = bink_ready && BINK_FRAMES_TRACED.fetch_add(1, Ordering::Relaxed) < 12;
+        let trace_frame = bink_ready
+            && q.shared.elapsed_us() > 7_000_000
+            && BINK_FRAMES_TRACED.fetch_add(1, Ordering::Relaxed) < 12;
         for &cl_ptr in list_ptrs {
             if cl_ptr.is_null() {
                 continue;
@@ -4276,8 +4278,12 @@ extern "win64" fn queue_execute_command_lists(
             // SAFETY: `cl_ptr` vérifié comme `D3D12CmdListObject` créé par le bridge.
             let cl = unsafe { &*cl_ptr };
             let ops = cl.ops.lock();
+            let mut trace_graphics_pid: Option<usize> = None;
             for op in ops.iter() {
                 if trace_frame {
+                    if let RecordedOp::Render(RenderCommand::SetPipeline { pipeline_id }) = op {
+                        trace_graphics_pid = Some(*pipeline_id);
+                    }
                     match op {
                         RecordedOp::SetRenderTarget {
                             rtv_handle,
@@ -4318,10 +4324,16 @@ extern "win64" fn queue_execute_command_lists(
                             );
                         }
                         RecordedOp::Render(RenderCommand::Draw { vertex_count, .. }) => {
-                            sb_info!(CHANNEL, "[BINK][F2150] FallbackDraw v={vertex_count}");
+                            sb_info!(
+                                CHANNEL,
+                                "[BINK][F2150] FallbackDraw v={vertex_count} pid={trace_graphics_pid:?}"
+                            );
                         }
                         RecordedOp::Render(RenderCommand::DrawIndexed { index_count, .. }) => {
-                            sb_info!(CHANNEL, "[BINK][F2150] FallbackDrawIndexed i={index_count}");
+                            sb_info!(
+                                CHANNEL,
+                                "[BINK][F2150] FallbackDrawIndexed i={index_count} pid={trace_graphics_pid:?}"
+                            );
                         }
                         RecordedOp::ComputeDispatch { x, y, z } => {
                             sb_info!(CHANNEL, "[BINK][F2150] FallbackDispatch ({x},{y},{z})");
@@ -4589,6 +4601,35 @@ extern "win64" fn queue_execute_command_lists(
                             let ps = native::resolve_stage(&mut ctx, &pso.stages[1], user_data);
                             (vs, ps)
                         };
+                        if trace_bink_enabled() {
+                            static DIAG: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            if DIAG.fetch_add(1, Ordering::Relaxed) < 8 {
+                                sb_info!(
+                                    CHANNEL,
+                                    "[BINK][draw pid={pipeline_id}] counts={counts:?} user0..16={:x?} strides={:?}",
+                                    &user_data[..user_data.len().min(16)],
+                                    vs.state.buffer_strides
+                                );
+                                for (i, b) in vs.state.bindings.iter().enumerate() {
+                                    match b {
+                                        sb_gpu::renderer::NativeBinding::Buffer(bytes) => {
+                                            let n = bytes.len().min(96);
+                                            sb_info!(
+                                                CHANNEL,
+                                                "[BINK][draw pid={pipeline_id}] VS res#{i} len={} head={:02x?}",
+                                                bytes.len(),
+                                                &bytes[..n]
+                                            );
+                                        }
+                                        other => sb_info!(
+                                            CHANNEL,
+                                            "[BINK][draw pid={pipeline_id}] VS res#{i} {other:?}"
+                                        ),
+                                    }
+                                }
+                            }
+                        }
                         render_cmds.push(native::draw_cmd(*pipeline_id, *counts, *indexed, vs, ps));
                     }
                     RecordedOp::NativeDispatch {
@@ -4608,6 +4649,46 @@ extern "win64" fn queue_execute_command_lists(
                             };
                             native::resolve_stage(&mut ctx, &pso.stages[0], user_data)
                         };
+                        if trace_bink_enabled() && q.shared.elapsed_us() > 8_300_000 {
+                            static DIAG: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            if DIAG.fetch_add(1, Ordering::Relaxed) < 12 {
+                                sb_info!(
+                                    CHANNEL,
+                                    "[BINK][dispatch pid={pipeline_id}] groups={groups:?} user0..16={:x?} strides={:?}",
+                                    &user_data[..user_data.len().min(16)],
+                                    cs.state.buffer_strides
+                                );
+                                for (i, b) in cs.state.bindings.iter().enumerate() {
+                                    let desc = match b {
+                                        sb_gpu::renderer::NativeBinding::Unbound => {
+                                            "Unbound".to_string()
+                                        }
+                                        sb_gpu::renderer::NativeBinding::Buffer(bytes) => {
+                                            format!("Buffer(len={})", bytes.len())
+                                        }
+                                        sb_gpu::renderer::NativeBinding::Image {
+                                            image_id, ..
+                                        } => {
+                                            format!("Image(id={image_id})")
+                                        }
+                                        sb_gpu::renderer::NativeBinding::Sampler(_) => {
+                                            "Sampler".to_string()
+                                        }
+                                    };
+                                    sb_info!(
+                                        CHANNEL,
+                                        "[BINK][dispatch pid={pipeline_id}] res#{i} {desc}"
+                                    );
+                                }
+                                for (i, r) in pso.stages[0].resources.iter().enumerate() {
+                                    sb_info!(
+                                        CHANNEL,
+                                        "[BINK][dispatch pid={pipeline_id}] plan#{i} {r:?}"
+                                    );
+                                }
+                            }
+                        }
                         native::run_dispatch(&mut renderer, *pipeline_id, *groups, cs);
                     }
                     RecordedOp::BindDescriptorTable { handle, slot } => {
@@ -5762,8 +5843,9 @@ fn copy_descriptor_run(dev: &D3D12DeviceObject, dst: usize, src: usize, count: u
     }
     drop(rtvs);
     // Les handles sont de vraies adresses sur la console : le titre peut lire/écrire les octets.
-    if crate::gdk_xs::is_xmem_address(src) || !sb_loader::trampoline::peek_memory(src, 1).is_empty()
-    {
+    let raw_ok = crate::gdk_xs::is_xmem_address(src)
+        || !sb_loader::trampoline::peek_memory(src, 1).is_empty();
+    if raw_ok {
         // SAFETY: les deux plages sont des zones de tas de descripteurs de `count × 32` octets.
         unsafe { core::ptr::copy(src as *const u8, dst as *mut u8, count * 32) };
     }
@@ -5780,7 +5862,8 @@ extern "win64" fn device_copy_descriptors_simple(
         return;
     }
     // SAFETY: `this` vérifié non-nul.
-    copy_descriptor_run(unsafe { &*this }, dest_start, src_start, num as usize);
+    let dev = unsafe { &*this };
+    copy_descriptor_run(dev, dest_start, src_start, num as usize);
 }
 
 /// `ID3D12Device::CopyDescriptors(numDest, destStarts, destSizes, numSrc, srcStarts, srcSizes, type)`

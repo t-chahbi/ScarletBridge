@@ -65,6 +65,9 @@ pub struct GraphicsPipelineConfig {
     pub depth_test: bool,
     pub depth_write: bool,
     pub depth_compare: vk::CompareOp,
+    /// `false` = pas de clipping near/far (`VK_EXT_depth_clip_enable`) : les UI plein écran
+    /// des consoles utilisent des z hors [0,1] et seraient coupées en diagonale sinon.
+    pub depth_clip: bool,
     pub topology: vk::PrimitiveTopology,
 }
 
@@ -87,6 +90,7 @@ impl Default for GraphicsPipelineConfig {
             depth_test: true,
             depth_write: true,
             depth_compare: vk::CompareOp::LESS_OR_EQUAL,
+            depth_clip: true,
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
         }
     }
@@ -1259,11 +1263,16 @@ impl VulkanRenderer {
         } else {
             vk::FrontFace::CLOCKWISE
         };
-        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        let mut depth_clip_state = vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default()
+            .depth_clip_enable(cfg.depth_clip);
+        let mut rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(poly_mode)
             .cull_mode(cfg.cull_mode)
             .front_face(front_face)
             .line_width(1.0);
+        if self.gpu.caps.has_depth_clip_enable {
+            rasterizer = rasterizer.push_next(&mut depth_clip_state);
+        }
 
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);

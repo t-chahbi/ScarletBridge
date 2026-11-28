@@ -33,6 +33,9 @@ pub struct GpuCapabilities {
     pub min_imported_host_pointer_alignment: u64,
     pub has_dynamic_rendering: bool,
     pub has_swapchain: bool,
+    /// `VK_EXT_depth_clip_enable` : permet de désactiver le clipping near/far par pipeline
+    /// (les UI consoles dessinent des triangles plein écran avec z hors [0,1]).
+    pub has_depth_clip_enable: bool,
     pub has_bc_compression: bool,
     pub has_fill_mode_non_solid: bool,
     pub has_ray_tracing: bool,
@@ -160,6 +163,7 @@ impl GpuContext {
         };
 
         let has_swapchain = has_ext(ash::khr::swapchain::NAME);
+        let has_depth_clip_enable_ext = has_ext(ash::ext::depth_clip_enable::NAME);
         let has_external_memory_host = has_ext(ash::ext::external_memory_host::NAME);
         let has_dynamic_rendering = has_ext(ash::khr::dynamic_rendering::NAME);
         let has_ray_tracing = has_ext(ash::khr::acceleration_structure::NAME)
@@ -172,6 +176,19 @@ impl GpuContext {
         if has_external_memory_host {
             enabled_dev_exts.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        if has_depth_clip_enable_ext {
+            enabled_dev_exts.push(ash::ext::depth_clip_enable::NAME.as_ptr());
+        }
+        let mut depth_clip_feature =
+            vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(true);
+        let has_depth_clip_enable = if has_depth_clip_enable_ext {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut depth_clip_feature);
+            // SAFETY: structures valides sur la pile, chaînées pour l'appel.
+            unsafe { instance.get_physical_device_features2(physical_device, &mut f2) };
+            depth_clip_feature.depth_clip_enable == vk::TRUE
+        } else {
+            false
+        };
 
         let mut min_host_align = 4096u64;
         if has_external_memory_host {
@@ -241,6 +258,9 @@ impl GpuContext {
         if has_subgroup_size_control {
             dev_create_info = dev_create_info.push_next(&mut sgs_enable);
         }
+        if has_depth_clip_enable {
+            dev_create_info = dev_create_info.push_next(&mut depth_clip_feature);
+        }
 
         // SAFETY: création du périphérique logique Vulkan.
         let device = unsafe { instance.create_device(physical_device, &dev_create_info, None) }?;
@@ -274,6 +294,7 @@ impl GpuContext {
             min_imported_host_pointer_alignment: min_host_align,
             has_dynamic_rendering,
             has_swapchain,
+            has_depth_clip_enable,
             has_bc_compression,
             has_fill_mode_non_solid,
             has_ray_tracing,
