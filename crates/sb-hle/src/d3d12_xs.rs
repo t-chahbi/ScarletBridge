@@ -5311,6 +5311,9 @@ fn build_graphics_pipeline_config(d: &D3D12GraphicsPipelineStateDesc) -> Graphic
         _ => vk::CullModeFlags::NONE,
     };
     cfg.front_ccw = d.rasterizer_state.front_counter_clockwise != 0;
+    // `DepthClipEnable = FALSE` est courant pour les UI plein écran console :
+    // sans le propager, Vulkan coupe le triangle en diagonale.
+    cfg.depth_clip = d.rasterizer_state.depth_clip_enable != 0;
 
     // Depth-Stencil state
     if d.depth_stencil_state.depth_enable != 0 {
@@ -10667,7 +10670,13 @@ extern "win64" fn sc3_present(
             if let Ok(path_str) = std::env::var("SB_DUMP_FRAME")
                 && !path_str.is_empty()
             {
-                let path = PathBuf::from(&path_str);
+                let mut path = PathBuf::from(&path_str);
+                path.set_file_name(format!(
+                    "dxgi_{}",
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "frame.ppm".into())
+                ));
                 match renderer.save_ppm(&path) {
                     Ok(()) => sb_info!(
                         "dxgi",
