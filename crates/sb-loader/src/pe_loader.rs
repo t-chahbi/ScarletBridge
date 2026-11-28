@@ -306,6 +306,18 @@ impl ModuleManager {
         if let Some(existing) = self.find_by_name(&norm) {
             return Ok(existing);
         }
+        // Diagnostic : neutraliser le décodeur Bink (ses descripteurs GPU ne sont pas
+        // résolus dans le bridge) pour vérifier le flux de boot hors cinématique.
+        if std::env::var("SB_STUB_BINK").ok().as_deref() == Some("1") && norm == "bink2scarlett.dll"
+        {
+            return Err(LoaderError::Io {
+                path: PathBuf::from(name_or_path),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Bink neutralisé par SB_STUB_BINK=1",
+                ),
+            });
+        }
 
         let disk_path = self
             .locate_dll_on_disk(name_or_path)

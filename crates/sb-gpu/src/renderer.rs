@@ -1027,10 +1027,18 @@ impl VulkanRenderer {
         let formats = unsafe {
             surface_loader.get_physical_device_surface_formats(self.gpu.physical_device, surface)
         }?;
+        // Le renderer dessine en R8G8B8A8 : préférer le même format de swapchain
+        // (vkCmdBlitImage exige des formats compatibles ; B8G8R8A8 mélange les canaux).
         let fmt = formats
             .iter()
             .copied()
-            .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
+            .find(|f| f.format == vk::Format::R8G8B8A8_UNORM)
+            .or_else(|| {
+                formats
+                    .iter()
+                    .copied()
+                    .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
+            })
             .or_else(|| formats.first().copied())
             .ok_or(GpuError::NoSurface)?;
 
@@ -1263,16 +1271,16 @@ impl VulkanRenderer {
         } else {
             vk::FrontFace::CLOCKWISE
         };
-        let mut depth_clip_state = vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default()
-            .depth_clip_enable(cfg.depth_clip);
-        let mut rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        // `depth_clamp_enable` ramène z dans [0,1] au lieu de le clipper : les
+        // triangles plein écran des UI console (z hors [0,1]) restent entiers.
+        // Évite VK_EXT_depth_clip_enable, dont l'état de pipeline faisait
+        // assertir le titre.
+        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(poly_mode)
             .cull_mode(cfg.cull_mode)
             .front_face(front_face)
+            .depth_clamp_enable(!cfg.depth_clip)
             .line_width(1.0);
-        if self.gpu.caps.has_depth_clip_enable {
-            rasterizer = rasterizer.push_next(&mut depth_clip_state);
-        }
 
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -2397,6 +2405,28 @@ impl VulkanRenderer {
                 &[dst_to_transfer],
             );
 
+            // Letterbox : préserve l'aspect de la cible (16:9) dans la fenêtre,
+            // sinon le texte de l'UI est écrasé horizontalement/verticalement.
+            let (sw, sh) = (f64::from(src_w.max(1)), f64::from(src_h.max(1)));
+            let (ww, wh) = (
+                f64::from(self.swapchain_extent.width.max(1)),
+                f64::from(self.swapchain_extent.height.max(1)),
+            );
+            let scale = (ww / sw).min(wh / sh);
+            let dw = (sw * scale).round().max(1.0) as i32;
+            let dh = (sh * scale).round().max(1.0) as i32;
+            let dx = ((self.swapchain_extent.width as i32 - dw) / 2).max(0);
+            let dy = ((self.swapchain_extent.height as i32 - dh) / 2).max(0);
+            let clear = vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 1.0],
+            };
+            dev.cmd_clear_color_image(
+                self.cmd_buf,
+                dst_img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &clear,
+                &[range],
+            );
             let blit = [vk::ImageBlit {
                 src_subresource: vk::ImageSubresourceLayers {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -2419,10 +2449,10 @@ impl VulkanRenderer {
                     layer_count: 1,
                 },
                 dst_offsets: [
-                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D { x: dx, y: dy, z: 0 },
                     vk::Offset3D {
-                        x: self.swapchain_extent.width as i32,
-                        y: self.swapchain_extent.height as i32,
+                        x: dx + dw,
+                        y: dy + dh,
                         z: 1,
                     },
                 ],
@@ -2434,7 +2464,7 @@ impl VulkanRenderer {
                 dst_img,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &blit,
-                vk::Filter::LINEAR,
+                vk::Filter::NEAREST,
             );
 
             let dst_to_present = vk::ImageMemoryBarrier::default()
