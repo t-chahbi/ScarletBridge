@@ -194,7 +194,8 @@ fn parse_guest_prefix(input: &str) -> Result<(VfsMount, &str), VfsError> {
         }
     }
 
-    // Lecteurs virtuels Windows / Xbox : G:\, S:\, T:\ (tout autre lecteur comme C:\ ou Z:\ est refusé).
+    // Lecteurs virtuels Windows / Xbox : G:\, S:\, T:\ et D:\ (zone de travail, rangée dans le même
+    // bac à sable temporaire que T:) ; tout autre lecteur comme C:\ ou Z:\ est refusé.
     let bytes = input.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         let drive = (bytes[0] as char).to_ascii_uppercase();
@@ -202,7 +203,7 @@ fn parse_guest_prefix(input: &str) -> Result<(VfsMount, &str), VfsError> {
         return match drive {
             'G' => Ok((VfsMount::Game, rest)),
             'S' => Ok((VfsMount::Save, rest)),
-            'T' => Ok((VfsMount::Temp, rest)),
+            'T' | 'D' => Ok((VfsMount::Temp, rest)),
             _ => Err(VfsError::UnsupportedPrefix(input.to_string())),
         };
     }
@@ -335,6 +336,9 @@ mod tests {
         assert!(vfs.resolve("/home/user/.ssh/id_rsa").is_err());
         assert!(vfs.resolve(r"Z:\home\user\secret").is_err());
         assert!(vfs.resolve(r"C:\Windows\System32\cmd.exe").is_err());
+        // `D:` est la zone de travail : dans le bac à sable temporaire, jamais hors de la racine.
+        assert!(vfs.resolve("D:/decorations/presets/").is_ok());
+        assert!(vfs.resolve(r"D:\..\..\etc\passwd").is_err());
         assert!(vfs.resolve(r"G:\assets\..\..\outside.txt").is_err());
         assert!(vfs.resolve("save:/../other_title/save.dat").is_err());
 
