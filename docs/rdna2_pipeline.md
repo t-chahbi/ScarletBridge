@@ -120,10 +120,24 @@ qui modifie EXEC impose la taille de sous-groupe (`subgroupSizeControl`) ou est 
 `D3D_PRIMITIVE_TOPOLOGY` (u32) dans `NativeListState::topology` ; chaque `NativeDraw` enregistré la
 capture (`RecordedOp::NativeDraw::topology`) et la transmet au renderer (`NativeDrawCmd::rect_list`).
 Journaux : `topologie N vue (nom)` (une fois par valeur), `premier draw natif en topologie N (nom) :
-V sommet(s)` (une fois par valeur), `topologie 0x… vue (inconnue/console)` en warn. Valeurs standard : 1
-point, 2 line list, 3 line strip, 4 tri list, 5 tri strip, 6 tri fan, 10-13 adjacences, 33..64 patch
-lists (0 = non définie). Les topologies standard autres que la liste de triangles ne sont **pas**
-émulées par le chemin natif (liste de triangles utilisée, avertissement unique).
+V sommet(s)` (une fois par valeur), `topologie 0x… vue (inconnue/console)` en warn.
+
+**Topologies standard, supportées nativement.** La topologie fait partie de la clé de variante de pipeline
+`(pipeline, topologie Vulkan, RECT_LIST, restart)` : la variante est instanciée à la demande au premier draw
+(`pipeline natif #N : variante topologie T (Vulkan …) créée`, une fois par variante) puis mise en cache ;
+le pipeline de base reste la liste de triangles. Table D3D → Vulkan : 1 `POINT_LIST`, 2 `LINE_LIST`, 3
+`LINE_STRIP`, 4 (et 0) `TRIANGLE_LIST`, 5 `TRIANGLE_STRIP`, 6 `TRIANGLE_FAN` (natif Vulkan), 10-13
+`*_WITH_ADJACENCY` (nécessitent `geometryShader`, activé ; sans GS les sommets d'adjacence sont ignorés).
+Patch lists (33..=64) : les pipelines natifs n'ont pas d'étages de tessellation, avertissement unique et
+liste de triangles. Si la création d'une variante échoue : avertissement et repli sur le pipeline de base.
+Sans point size écrit par le VS (le traducteur ignore `exp pos1`), la taille des points est celle par défaut
+du pilote (1 px sur RADV) ; les lignes ont une largeur de 1.
+
+**Primitive restart.** `primitiveRestartEnable` n'est activé que si le PSO D3D12 demande
+`IBStripCutValue != 0` (`GraphicsPipelineConfig::primitive_restart`, posé par `build_graphics_pipeline_config`) et
+uniquement pour `LINE_STRIP`, `TRIANGLE_STRIP`, `TRIANGLE_FAN` et leurs adjacences (Vulkan l'interdit sans
+extension pour les listes). Les indices de coupure sont ceux du type d'index (`0xFFFF` / `0xFFFFFFFF`) ;
+les PSO FSPX compute/graphique sans descripteur D3D12 gardent le restart désactivé.
 
 **Sélection RECT_LIST.** Une topologie est une RECT_LIST si elle figure dans `SB_RECTLIST_TOPOLOGY=n[,m]`
 (décimal ou `0x…`) ou si elle n'est pas une valeur D3D standard (auto-détection, avertissement
@@ -140,7 +154,7 @@ sont copiés de `v0`. Sémantique : `v0` est le coin pivot (adjacent à `v1` et 
 RADV/radeonsi (`(-1,-1), (-1,1), (1,-1)` → 4e coin `(1,1)`) ; le matériel ne cull pas les rectangles : la
 variante désactive le culling. Si `geometryShader` est absent (feature activée à la création du
 device) ou si la création échoue : message clair et repli sur le triangle simple.
-Limites : un seul rectangle par triplet (`vertex_count` multiple de 3), le profondeur/clip des sommets
+Limites RECT_LIST : un seul rectangle par triplet (`vertex_count` multiple de 3), le profondeur/clip des sommets
 suit l'extrapolation linéaire (pas de `clip_distance`/`point_size`), les varyings du VS sont tous
 supposés `f32` (le traducteur RDNA 2 n'émet que des `vec4` flottants).
 

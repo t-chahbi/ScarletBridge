@@ -152,6 +152,9 @@ Voir `docs/rdna2_pipeline.md` (modèle de liaison) et `docs/rdna2.md` (traducteu
   compactés en 32 user-SGPR (`pack_user_sgprs`) ; au `ExecuteCommandLists`, V#/T#/S# **lus dans les mots matériels**
   des handles, résolus vers tampons / images (cache adresse+format+dimensions+hachage) / échantillonneurs.
 - Topologies : `IASetPrimitiveTopology` suivi par liste (`NativeListState::topology`) et transmis à chaque draw natif ;
+  **toutes les topologies standard sont natives** (points, lignes, bandes, éventail, adjacences ; patch lists refusées,
+  liste de triangles) via une variante de pipeline `(pipeline, topologie, rect, restart)` créée à la demande, restart
+  seulement si `IBStripCutValue != 0` ;
   une topologie listée dans `SB_RECTLIST_TOPOLOGY=n[,m]` ou non standard (valeur console) est une **RECT_LIST** (3
   sommets = 3 coins, 4e = v1+v2−v0), émulée par un shader de géométrie SPIR-V généré (`sb-gpu/src/rect_gs.rs`,
   variante de pipeline créée à la demande, culling désactivé, repli triangle sans `geometryShader`) ;

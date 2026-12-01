@@ -4678,6 +4678,7 @@ extern "win64" fn queue_execute_command_lists(
                             *counts,
                             *indexed,
                             native::topology_is_rect(*topology),
+                            *topology,
                             vs,
                             ps,
                         ));
@@ -5296,7 +5297,11 @@ fn d3d12_compare_to_vk(func: u32) -> vk::CompareOp {
 }
 
 fn build_graphics_pipeline_config(d: &D3D12GraphicsPipelineStateDesc) -> GraphicsPipelineConfig {
-    let mut cfg = GraphicsPipelineConfig::default();
+    // `IBStripCutValue` != 0 : restart de primitive pour les bandes indexées (0xFFFF / 0xFFFFFFFF).
+    let mut cfg = GraphicsPipelineConfig {
+        primitive_restart: d.ib_strip_cut_value != 0,
+        ..GraphicsPipelineConfig::default()
+    };
 
     // InputLayout personnalisé (`D3D12_INPUT_ELEMENT_DESC`) si fourni.
     if !d.input_layout.input_element_descs.is_null() && d.input_layout.num_elements > 0 {

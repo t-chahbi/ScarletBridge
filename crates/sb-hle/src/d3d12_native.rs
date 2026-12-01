@@ -327,15 +327,6 @@ pub(crate) fn log_topology_seen(t: u32) {
         Some(n) => sb_info!(CHANNEL, "topologie {t} vue ({n})"),
         None => sb_warn!(CHANNEL, "topologie {t:#x} vue (inconnue/console)"),
     }
-    if let Some(n) = topology_name(t)
-        && !matches!(t, 0 | 4)
-        && !rect_selection().explicit.contains(&t)
-    {
-        sb_warn!(
-            CHANNEL,
-            "topologie {t} ({n}) : non émulée par le chemin natif (liste de triangles utilisée)"
-        );
-    }
 }
 
 /// Journalise (une fois par valeur) le nombre de sommets du premier draw natif utilisant `t`.
@@ -2105,6 +2096,7 @@ pub(crate) fn draw_cmd(
     counts: (u32, u32, u32, u32),
     indexed: Option<(u32, i32)>,
     rect_list: bool,
+    topology: u32,
     vs: ResolvedStage,
     ps: ResolvedStage,
 ) -> RenderCommand {
@@ -2116,6 +2108,7 @@ pub(crate) fn draw_cmd(
         first_instance: counts.3,
         indexed,
         rect_list,
+        topology,
         vs: vs.state,
         ps: ps.state,
     }))

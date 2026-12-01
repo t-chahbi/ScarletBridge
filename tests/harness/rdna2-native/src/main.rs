@@ -8,7 +8,7 @@
 //!    T# + S# lus dans les tas, teinte par constantes racine) ;
 //! 4. **image de stockage** : deux programmes compute écrivent (`image_store`) puis relisent et
 //!    modifient (`image_load` + `image_store`) une texture 2D RGBA32F 8x8 par un UAV (T#) ;
-//!    puis un draw `RECT_LIST` de console (topologie inconnue 0x1234, 3 sommets = 3 coins) ;
+//!    puis un draw `RECT_LIST` de console (topologie inconnue 0x1234, 3 sommets = 3 coins) puis un quad `TRIANGLESTRIP` de 4 sommets ;
 //! 5. relit le résultat (tampon de lecture / UAV) et vérifie les valeurs et les pixels.
 //!
 //! Les octets de code ont été assemblés avec `llvm-mc -triple=amdgcn -mcpu=gfx1030
@@ -1203,6 +1203,59 @@ mod win_impl {
             }
             println!(
                 "[rdna2_native] RECT_LIST (topologie 0x1234) : rectangle plein écran, 4 coins vérifiés"
+            );
+
+            // 4e passe : TRIANGLESTRIP (5) de 4 sommets = quad plein écran (les deux triangles).
+            let strip: [f32; 32] = [
+                -1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, //
+                1.0, -1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, //
+                -1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, //
+                1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0,
+            ];
+            let vb4 = ctx.buffer(&f32s(&strip), 128);
+            buffer_view(ctx, vb4, 128, false, cpu);
+            let cl4 = ctx.cmd_list();
+            let set_pso: extern "win64" fn(*mut c_void, *mut c_void) = vtbl_fn(cl4, 25);
+            let set_rs: extern "win64" fn(*mut c_void, *mut c_void) = vtbl_fn(cl4, 30);
+            let set_table: extern "win64" fn(*mut c_void, u32, u64) = vtbl_fn(cl4, 32);
+            let set_consts: extern "win64" fn(*mut c_void, u32, u32, *const u32, u32) =
+                vtbl_fn(cl4, 36);
+            let set_topology: extern "win64" fn(*mut c_void, u32) = vtbl_fn(cl4, 20);
+            let clear: extern "win64" fn(*mut c_void, usize, *const [f32; 4], u32, *const c_void) =
+                vtbl_fn(cl4, 48);
+            let draw: extern "win64" fn(*mut c_void, u32, u32, u32, u32) = vtbl_fn(cl4, 12);
+            let copy: extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) = vtbl_fn(cl4, 17);
+            clear(cl4, 0, &[0.0, 0.0, 0.0, 1.0], 0, ptr::null());
+            set_pso(cl4, pso);
+            set_rs(cl4, rs);
+            set_table(cl4, 0, gpu);
+            set_table(cl4, 1, sgpu);
+            set_consts(cl4, 2, 4, [1.0f32.to_bits(); 4].as_ptr(), 0);
+            set_topology(cl4, 5);
+            draw(cl4, 4, 1, 0, 0);
+            copy(cl4, rb, backbuffer);
+            ctx.execute_and_wait(cl4);
+            let pixels = read_resource(rb, W * W * 4);
+            let px = |x: usize, y: usize| {
+                let i = (y * W + x) * 4;
+                [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+            };
+            let corners = [
+                ((2, 61), texels[0], "bas-gauche"),
+                ((61, 61), texels[1], "bas-droite"),
+                ((2, 2), texels[2], "haut-gauche"),
+                ((61, 2), texels[3], "haut-droite (2e triangle de la bande)"),
+            ];
+            for ((x, y), want, what) in corners {
+                let got = px(x, y);
+                println!("[rdna2_native] TRIANGLESTRIP pixel ({x},{y}) {what} = {got:?}");
+                if !got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1) {
+                    println!("[rdna2_native] ECHEC TRIANGLESTRIP : coin non couvert");
+                    return false;
+                }
+            }
+            println!(
+                "[rdna2_native] TRIANGLESTRIP (topologie 5, 4 sommets) : quad plein écran, 4 coins vérifiés"
             );
             true
         }

@@ -69,6 +69,9 @@ pub struct GraphicsPipelineConfig {
     /// des consoles utilisent des z hors [0,1] et seraient coupées en diagonale sinon.
     pub depth_clip: bool,
     pub topology: vk::PrimitiveTopology,
+    /// `IBStripCutValue != 0` : `primitiveRestartEnable` pour les topologies en bande/éventail
+    /// (indices `0xFFFF` / `0xFFFFFFFF`). Ignoré pour les listes (Vulkan l'interdit sans extension).
+    pub primitive_restart: bool,
 }
 
 impl Default for GraphicsPipelineConfig {
@@ -92,6 +95,7 @@ impl Default for GraphicsPipelineConfig {
             depth_compare: vk::CompareOp::LESS_OR_EQUAL,
             depth_clip: true,
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            primitive_restart: false,
         }
     }
 }
@@ -395,7 +399,7 @@ pub struct VulkanRenderer {
     /// Pipelines graphiques natifs RDNA 2 (clé = identifiant dans `pipelines`).
     native_gfx: NativePipelines,
     /// Variantes RECT_LIST (clé = identifiant de pipeline natif ; `None` = création impossible).
-    native_rect: HashMap<usize, Option<native::NativeRectPipeline>>,
+    native_variants: HashMap<native::NativeVariantKey, Option<native::NativeVariantPipeline>>,
     /// Pipelines compute natifs RDNA 2 (clé = identifiant dans `compute_pipelines`).
     native_cs: NativePipelines,
     native_images: Vec<Option<NativeImage>>,
@@ -602,7 +606,7 @@ impl VulkanRenderer {
             pipelines: Vec::new(),
             compute_pipelines: Vec::new(),
             native_gfx: NativePipelines::new(),
-            native_rect: HashMap::new(),
+            native_variants: HashMap::new(),
             native_cs: NativePipelines::new(),
             native_images: Vec::new(),
             native_fallback_storage: None,
@@ -1257,8 +1261,11 @@ impl VulkanRenderer {
         cfg: &GraphicsPipelineConfig,
     ) -> Result<vk::Pipeline, String> {
         let dev = &self.gpu.device;
-        let input_assembly =
-            vk::PipelineInputAssemblyStateCreateInfo::default().topology(cfg.topology);
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(cfg.topology)
+            .primitive_restart_enable(
+                cfg.primitive_restart && native::topology_allows_restart(cfg.topology),
+            );
 
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
@@ -2075,14 +2082,11 @@ impl VulkanRenderer {
                         if let (Some(set), Some(Some(gp))) =
                             (native_sets[i], self.pipelines.get(nd.pipeline_id))
                         {
-                            let pipe = if nd.rect_list {
-                                self.native_rect
-                                    .get(&nd.pipeline_id)
-                                    .and_then(|r| r.as_ref())
-                                    .map_or(gp.pipeline, |r| r.pipeline())
-                            } else {
-                                gp.pipeline
-                            };
+                            let pipe = self
+                                .native_variant_key(nd)
+                                .and_then(|k| self.native_variants.get(&k))
+                                .and_then(|r| r.as_ref())
+                                .map_or(gp.pipeline, |r| r.pipeline());
                             dev.cmd_bind_pipeline(
                                 self.cmd_buf,
                                 vk::PipelineBindPoint::GRAPHICS,

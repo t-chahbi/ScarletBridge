@@ -106,6 +106,9 @@ pub struct NativeDrawCmd {
     /// Primitive RECT_LIST de console (3 sommets = 3 coins d'un rectangle) : émulée par un shader
     /// de géométrie (`crate::rect_gs`), voir `docs/rdna2_pipeline.md`.
     pub rect_list: bool,
+    /// `D3D_PRIMITIVE_TOPOLOGY` du draw (0 = non définie = liste de triangles). Ignorée pour une
+    /// RECT_LIST (entrée Vulkan `TRIANGLE_LIST`).
+    pub topology: u32,
     pub vs: NativeStageState,
     pub ps: NativeStageState,
 }
@@ -240,23 +243,104 @@ struct RectSource {
     cfg: GraphicsPipelineConfig,
 }
 
-/// Variante RECT_LIST d'un pipeline natif (VS + GS généré + PS, culling désactivé).
-pub(crate) struct NativeRectPipeline {
+/// Clé d'une variante de pipeline natif : `(pipeline, topologie Vulkan, RECT_LIST, restart)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct NativeVariantKey {
+    pub pid: usize,
+    /// Valeur brute de `vk::PrimitiveTopology`.
+    pub topology: i32,
+    pub rect: bool,
+    pub restart: bool,
+}
+
+/// Variante d'un pipeline natif (autre topologie et/ou RECT_LIST par shader de géométrie).
+pub(crate) struct NativeVariantPipeline {
     gpu: Arc<GpuContext>,
     pipeline: vk::Pipeline,
 }
 
-impl NativeRectPipeline {
+impl NativeVariantPipeline {
     pub(crate) fn pipeline(&self) -> vk::Pipeline {
         self.pipeline
     }
 }
 
-impl Drop for NativeRectPipeline {
+impl Drop for NativeVariantPipeline {
     fn drop(&mut self) {
-        // SAFETY: pipeline créé par `ensure_native_rect_pipeline`, GPU inactif au démontage.
+        // SAFETY: pipeline créé par `ensure_native_variant`, GPU inactif au démontage.
         unsafe { self.gpu.device.destroy_pipeline(self.pipeline, None) };
     }
+}
+
+/// Table `D3D_PRIMITIVE_TOPOLOGY` -> topologie Vulkan (sans extension) : listes, bandes,
+/// éventail natif, variantes d'adjacence (nécessitent `geometryShader`). `None` : patch lists
+/// (33..=64, tessellation absente des pipelines natifs) et valeurs inconnues.
+pub(crate) fn d3d_topology_to_vk(t: u32) -> Option<vk::PrimitiveTopology> {
+    use vk::PrimitiveTopology as T;
+    Some(match t {
+        0 | 4 => T::TRIANGLE_LIST,
+        1 => T::POINT_LIST,
+        2 => T::LINE_LIST,
+        3 => T::LINE_STRIP,
+        5 => T::TRIANGLE_STRIP,
+        6 => T::TRIANGLE_FAN,
+        10 => T::LINE_LIST_WITH_ADJACENCY,
+        11 => T::LINE_STRIP_WITH_ADJACENCY,
+        12 => T::TRIANGLE_LIST_WITH_ADJACENCY,
+        13 => T::TRIANGLE_STRIP_WITH_ADJACENCY,
+        _ => return None,
+    })
+}
+
+/// Topologies où `primitiveRestartEnable` est autorisé sans extension (bandes / éventail).
+pub(crate) fn topology_allows_restart(t: vk::PrimitiveTopology) -> bool {
+    use vk::PrimitiveTopology as T;
+    matches!(
+        t,
+        T::LINE_STRIP
+            | T::TRIANGLE_STRIP
+            | T::TRIANGLE_FAN
+            | T::LINE_STRIP_WITH_ADJACENCY
+            | T::TRIANGLE_STRIP_WITH_ADJACENCY
+    )
+}
+
+fn topology_needs_geometry_shader(t: vk::PrimitiveTopology) -> bool {
+    use vk::PrimitiveTopology as T;
+    matches!(
+        t,
+        T::LINE_LIST_WITH_ADJACENCY
+            | T::LINE_STRIP_WITH_ADJACENCY
+            | T::TRIANGLE_LIST_WITH_ADJACENCY
+            | T::TRIANGLE_STRIP_WITH_ADJACENCY
+    )
+}
+
+/// Clé de variante normalisée d'un draw ; `None` = le pipeline de base (liste de triangles, sans
+/// restart) convient. Pour une RECT_LIST l'entrée est toujours `TRIANGLE_LIST` (le GS fait le
+/// reste) et le restart est ignoré.
+pub(crate) fn variant_key_for(
+    pid: usize,
+    d3d_topology: u32,
+    rect: bool,
+    cut_restart: bool,
+) -> Option<NativeVariantKey> {
+    let topo = if rect {
+        vk::PrimitiveTopology::TRIANGLE_LIST
+    } else {
+        // patch lists / inconnues : repli sur la liste de triangles (avertissement ailleurs)
+        d3d_topology_to_vk(d3d_topology).unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST)
+    };
+    let restart = !rect && cut_restart && topology_allows_restart(topo);
+    if !rect && !restart && topo == vk::PrimitiveTopology::TRIANGLE_LIST {
+        return None;
+    }
+    Some(NativeVariantKey {
+        pid,
+        topology: topo.as_raw(),
+        rect,
+        restart,
+    })
 }
 
 impl Drop for NativePipelineInfo {
@@ -1413,29 +1497,67 @@ impl VulkanRenderer {
         }
     }
 
-    /// Crée (une seule fois par pipeline) la variante RECT_LIST : VS + GS généré + PS en
-    /// `TRIANGLE_LIST`, culling désactivé. Sans `geometryShader` ou en cas d'échec, `None` est
-    /// mémorisé (avertissement unique) et le dessin retombe sur le triangle simple.
-    fn ensure_native_rect_pipeline(&mut self, pid: usize) {
-        if self.native_rect.contains_key(&pid) {
-            return;
-        }
-        let built = self.build_native_rect_pipeline(pid);
-        match &built {
-            Ok(_) => sb_info!(
-                "renderer",
-                "pipeline natif #{pid} : variante RECT_LIST (shader de géométrie) créée"
-            ),
-            Err(e) => sb_warn!(
-                "renderer",
-                "pipeline natif #{pid} : RECT_LIST non émulé ({e}) ; repli sur TRIANGLE_LIST (rectangle incomplet)"
-            ),
-        }
-        self.native_rect.insert(pid, built.ok());
+    /// Clé de variante d'un draw (voir [`variant_key_for`]).
+    pub(crate) fn native_variant_key(&self, nd: &NativeDrawCmd) -> Option<NativeVariantKey> {
+        let restart = self
+            .native_gfx
+            .get(&nd.pipeline_id)
+            .and_then(|i| i.rect.as_ref())
+            .is_some_and(|r| r.cfg.primitive_restart);
+        variant_key_for(nd.pipeline_id, nd.topology, nd.rect_list, restart)
     }
 
-    fn build_native_rect_pipeline(&self, pid: usize) -> Result<NativeRectPipeline, String> {
-        if !self.gpu.caps.has_geometry_shader {
+    /// Crée (une seule fois par clé) la variante de pipeline d'un draw : autre topologie Vulkan
+    /// et/ou RECT_LIST (VS + GS généré + PS en `TRIANGLE_LIST`, culling désactivé). En cas
+    /// d'échec, `None` est mémorisé (avertissement unique) et le dessin retombe sur le pipeline de
+    /// base (liste de triangles).
+    fn ensure_native_variant(&mut self, nd: &NativeDrawCmd) {
+        if (33..=64).contains(&nd.topology) && !nd.rect_list {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                sb_warn!(
+                    "renderer",
+                    "topologie {} (patch list) : les pipelines natifs n'ont pas d'étages de tessellation, liste de triangles utilisée",
+                    nd.topology
+                );
+            }
+        }
+        let Some(key) = self.native_variant_key(nd) else {
+            return;
+        };
+        if self.native_variants.contains_key(&key) {
+            return;
+        }
+        let built = self.build_native_variant(&key);
+        let what = if key.rect {
+            "variante RECT_LIST (shader de géométrie)".to_string()
+        } else {
+            format!(
+                "variante topologie {} (Vulkan {:?})",
+                nd.topology,
+                vk::PrimitiveTopology::from_raw(key.topology)
+            )
+        };
+        match &built {
+            Ok(_) => sb_info!("renderer", "pipeline natif #{} : {what} créée", key.pid),
+            Err(e) => sb_warn!(
+                "renderer",
+                "pipeline natif #{} : {what} impossible ({e}) ; repli sur la liste de triangles",
+                key.pid
+            ),
+        }
+        self.native_variants.insert(key, built.ok());
+    }
+
+    fn build_native_variant(
+        &self,
+        key: &NativeVariantKey,
+    ) -> Result<NativeVariantPipeline, String> {
+        let pid = key.pid;
+        let topo = vk::PrimitiveTopology::from_raw(key.topology);
+        if (key.rect || topology_needs_geometry_shader(topo)) && !self.gpu.caps.has_geometry_shader
+        {
             return Err("le GPU n'offre pas geometryShader".into());
         }
         let info = self.native_gfx.get(&pid).ok_or("pipeline natif inconnu")?;
@@ -1446,20 +1568,25 @@ impl VulkanRenderer {
             .and_then(|p| p.as_ref())
             .map(|p| p.layout)
             .ok_or("layout de pipeline absent")?;
-        let mut params = info.stages[0].vs_params.clone();
-        params.sort_unstable();
-        params.dedup();
-        let varyings: Vec<crate::rect_gs::GsVarying> = params
-            .iter()
-            .map(|&location| crate::rect_gs::GsVarying {
-                location,
-                flat_uint: false,
-            })
-            .collect();
-        let gs_spv = crate::rect_gs::rect_list_geometry_shader(&varyings);
         let mut cfg = src.cfg.clone();
-        cfg.topology = vk::PrimitiveTopology::TRIANGLE_LIST;
-        cfg.cull_mode = vk::CullModeFlags::NONE;
+        cfg.topology = topo;
+        cfg.primitive_restart = key.restart;
+        let gs_spv = if key.rect {
+            let mut params = info.stages[0].vs_params.clone();
+            params.sort_unstable();
+            params.dedup();
+            let varyings: Vec<crate::rect_gs::GsVarying> = params
+                .iter()
+                .map(|&location| crate::rect_gs::GsVarying {
+                    location,
+                    flat_uint: false,
+                })
+                .collect();
+            cfg.cull_mode = vk::CullModeFlags::NONE;
+            Some(crate::rect_gs::rect_list_geometry_shader(&varyings))
+        } else {
+            None
+        };
         let dev = &self.gpu.device;
         let mk = |code: &[u32], what: &str| {
             // SAFETY: création d'un module depuis du SPIR-V généré/traduit.
@@ -1468,51 +1595,47 @@ impl VulkanRenderer {
             }
             .map_err(|e| format!("vkCreateShaderModule({what}) : {e}"))
         };
-        let vs = mk(&src.vs_spv, "VS")?;
-        let gs = match mk(&gs_spv, "GS RECT_LIST") {
-            Ok(m) => m,
-            Err(e) => {
-                // SAFETY: module créé ci-dessus, non utilisé.
-                unsafe { dev.destroy_shader_module(vs, None) };
-                return Err(e);
+        let mut modules: Vec<vk::ShaderModule> = Vec::new();
+        let mut stages: Vec<vk::PipelineShaderStageCreateInfo> = Vec::new();
+        let mut result: Result<(), String> = Ok(());
+        let mut add = |code: &[u32], what: &str, stage: vk::ShaderStageFlags| {
+            if result.is_err() {
+                return;
             }
-        };
-        let ps = match mk(&src.ps_spv, "PS") {
-            Ok(m) => m,
-            Err(e) => {
-                // SAFETY: modules créés ci-dessus, non utilisés.
-                unsafe {
-                    dev.destroy_shader_module(vs, None);
-                    dev.destroy_shader_module(gs, None);
+            match mk(code, what) {
+                Ok(m) => {
+                    modules.push(m);
+                    stages.push(
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(stage)
+                            .module(m)
+                            .name(c"main"),
+                    );
                 }
-                return Err(e);
+                Err(e) => result = Err(e),
             }
         };
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(vs)
-                .name(c"main"),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::GEOMETRY)
-                .module(gs)
-                .name(c"main"),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(ps)
-                .name(c"main"),
-        ];
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-        let res = self.create_gfx_pipeline_raw(&stages, &vertex_input, layout, &cfg);
+        add(&src.vs_spv, "VS", vk::ShaderStageFlags::VERTEX);
+        if let Some(g) = &gs_spv {
+            add(g, "GS RECT_LIST", vk::ShaderStageFlags::GEOMETRY);
+        }
+        add(&src.ps_spv, "PS", vk::ShaderStageFlags::FRAGMENT);
+        let pipeline = match result {
+            Ok(()) => {
+                let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+                self.create_gfx_pipeline_raw(&stages, &vertex_input, layout, &cfg)
+            }
+            Err(e) => Err(e),
+        };
         // SAFETY: modules détruits après la création du pipeline.
         unsafe {
-            dev.destroy_shader_module(vs, None);
-            dev.destroy_shader_module(gs, None);
-            dev.destroy_shader_module(ps, None);
+            for m in modules {
+                dev.destroy_shader_module(m, None);
+            }
         }
-        Ok(NativeRectPipeline {
+        Ok(NativeVariantPipeline {
             gpu: Arc::clone(&self.gpu),
-            pipeline: res?,
+            pipeline: pipeline?,
         })
     }
 
@@ -1540,10 +1663,8 @@ impl VulkanRenderer {
             sb_warn!("renderer", "image de repli de stockage : {e}");
         }
         for c in commands {
-            if let RenderCommand::NativeDraw(nd) = c
-                && nd.rect_list
-            {
-                self.ensure_native_rect_pipeline(nd.pipeline_id);
+            if let RenderCommand::NativeDraw(nd) = c {
+                self.ensure_native_variant(nd);
             }
         }
         for (i, c) in commands.iter().enumerate() {
@@ -1851,7 +1972,7 @@ impl VulkanRenderer {
 
     /// Détruit les pipelines natifs et les images natives (appelé par `Drop`).
     pub(crate) fn native_teardown(&mut self) {
-        self.native_rect.clear();
+        self.native_variants.clear();
         self.native_gfx.clear();
         self.native_cs.clear();
         self.native_images.clear();
@@ -2214,7 +2335,7 @@ mod tests {
             [3.0, -1.0, 0.0, 1.0, 2.0, 0.0, 0.0, 1.0],
             [-1.0, 3.0, 0.0, 1.0, 0.0, 2.0, 0.0, 1.0],
         ];
-        textured_draw_ex(r, pid, tint, img, &verts, false);
+        textured_draw_ex(r, pid, tint, img, &verts, false, 0);
     }
 
     fn textured_draw_ex(
@@ -2222,8 +2343,9 @@ mod tests {
         pid: usize,
         tint: [f32; 4],
         img: usize,
-        verts: &[[f32; 8]; 3],
+        verts: &[[f32; 8]],
         rect_list: bool,
+        topology: u32,
     ) {
         let vb: Vec<u8> = verts.iter().flat_map(|v| f32s(v)).collect();
         let mut ps_user = vec![0u32; 4];
@@ -2231,12 +2353,13 @@ mod tests {
         let id = pid;
         let cmd = NativeDrawCmd {
             pipeline_id: id,
-            vertex_count: 3,
+            vertex_count: verts.len() as u32,
             instance_count: 1,
             first_vertex: 0,
             first_instance: 0,
             indexed: None,
             rect_list,
+            topology,
             vs: NativeStageState {
                 user_data: vec![0, 0],
                 bindings: vec![NativeBinding::Buffer(vb)],
@@ -2303,7 +2426,7 @@ mod tests {
             let i = (y * 64 + x) * 4;
             [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
         };
-        textured_draw_ex(&mut r, pid, [1.0; 4], img, &verts, true);
+        textured_draw_ex(&mut r, pid, [1.0; 4], img, &verts, true, 0);
         let buf = r.readback_rgba().unwrap();
         assert_eq!(px(&buf, 2, 61), [255, 0, 0, 255], "bas-gauche");
         assert_eq!(px(&buf, 61, 61), [0, 255, 0, 255], "bas-droite");
@@ -2316,7 +2439,7 @@ mod tests {
         let covered = buf.chunks(4).filter(|p| p[..3] != [0, 0, 0]).count();
         assert_eq!(covered, 64 * 64, "tous les pixels couverts");
         // Même draw en simple triangle : la moitié seulement (le coin haut-droit reste noir).
-        textured_draw_ex(&mut r, pid, [1.0; 4], img, &verts, false);
+        textured_draw_ex(&mut r, pid, [1.0; 4], img, &verts, false, 0);
         let buf = r.readback_rgba().unwrap();
         assert_eq!(
             px(&buf, 61, 2)[..3],
@@ -2324,6 +2447,206 @@ mod tests {
             "triangle : coin opposé non rempli"
         );
         assert_eq!(px(&buf, 2, 61), [255, 0, 0, 255]);
+    }
+
+    fn topo_setup() -> Option<(VulkanRenderer, usize, usize)> {
+        let mut r = renderer(64, 64)?;
+        let pid = r
+            .create_native_graphics_pipeline(
+                &samples::vs_textured().to_bytes(),
+                &samples::ps_tint().to_bytes(),
+                &GraphicsPipelineConfig::default(),
+            )
+            .unwrap();
+        let texels: [[u8; 4]; 4] = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 255, 255],
+        ];
+        let data: Vec<u8> = texels.iter().flatten().copied().collect();
+        let img = r
+            .create_native_image(2, 2, vk::Format::R8G8B8A8_UNORM, &data)
+            .unwrap();
+        Some((r, pid, img))
+    }
+
+    fn vtx(x: f32, y: f32, u: f32, v: f32) -> [f32; 8] {
+        [x, y, 0.0, 1.0, u, v, 0.0, 1.0]
+    }
+
+    /// Quad plein écran en TRIANGLESTRIP (4 sommets) et en TRIANGLEFAN : 4 coins couverts.
+    #[test]
+    fn native_triangle_strip_and_fan_quads_cover_the_whole_screen() {
+        let Some((mut r, pid, img)) = topo_setup() else {
+            eprintln!("aucun GPU Vulkan : test ignoré");
+            return;
+        };
+        let px = |buf: &[u8], x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let cases: [(&str, u32, [[f32; 8]; 4]); 2] = [
+            (
+                "strip",
+                5,
+                [
+                    vtx(-1.0, -1.0, 0.0, 0.0),
+                    vtx(1.0, -1.0, 1.0, 0.0),
+                    vtx(-1.0, 1.0, 0.0, 1.0),
+                    vtx(1.0, 1.0, 1.0, 1.0),
+                ],
+            ),
+            (
+                "fan",
+                6,
+                [
+                    vtx(-1.0, -1.0, 0.0, 0.0),
+                    vtx(1.0, -1.0, 1.0, 0.0),
+                    vtx(1.0, 1.0, 1.0, 1.0),
+                    vtx(-1.0, 1.0, 0.0, 1.0),
+                ],
+            ),
+        ];
+        for (name, topo, verts) in cases {
+            textured_draw_ex(&mut r, pid, [1.0; 4], img, &verts, false, topo);
+            let buf = r.readback_rgba().unwrap();
+            assert_eq!(px(&buf, 2, 61), [255, 0, 0, 255], "{name} bas-gauche");
+            assert_eq!(px(&buf, 61, 61), [0, 255, 0, 255], "{name} bas-droite");
+            assert_eq!(px(&buf, 2, 2), [0, 0, 255, 255], "{name} haut-gauche");
+            assert_eq!(px(&buf, 61, 2), [255, 255, 255, 255], "{name} haut-droite");
+            let covered = buf.chunks(4).filter(|p| p[..3] != [0, 0, 0]).count();
+            assert_eq!(covered, 64 * 64, "{name} : tous les pixels couverts");
+        }
+        // Le même quad en liste de triangles (4 sommets) : un seul triangle, coin opposé vide.
+        let quad = [
+            vtx(-1.0, -1.0, 0.0, 0.0),
+            vtx(1.0, -1.0, 1.0, 0.0),
+            vtx(-1.0, 1.0, 0.0, 1.0),
+            vtx(1.0, 1.0, 1.0, 1.0),
+        ];
+        textured_draw_ex(&mut r, pid, [1.0; 4], img, &quad, false, 4);
+        let buf = r.readback_rgba().unwrap();
+        assert_eq!(px(&buf, 61, 2)[..3], [0, 0, 0]);
+    }
+
+    /// LINELIST / LINESTRIP / POINTLIST : primitives non triangulaires rastérisées.
+    #[test]
+    fn native_line_and_point_topologies_rasterize() {
+        let Some((mut r, pid, img)) = topo_setup() else {
+            eprintln!("aucun GPU Vulkan : test ignoré");
+            return;
+        };
+        let lit = |buf: &[u8]| -> Vec<(usize, usize)> {
+            buf.chunks(4)
+                .enumerate()
+                .filter(|(_, p)| p[..3] != [0, 0, 0])
+                .map(|(i, _)| (i % 64, i / 64))
+                .collect()
+        };
+        // ligne horizontale au milieu : y = 0 (pixel ~32), de x = -0.5 à 0.5
+        let line = [vtx(-0.5, 0.0, 0.5, 0.5), vtx(0.5, 0.0, 0.5, 0.5)];
+        for (name, topo) in [("line list", 2u32), ("line strip", 3)] {
+            textured_draw_ex(&mut r, pid, [1.0; 4], img, &line, false, topo);
+            let px = lit(&r.readback_rgba().unwrap());
+            assert!(px.len() >= 20, "{name} : {} pixels", px.len());
+            assert!(
+                px.iter()
+                    .all(|&(x, y)| (14..=50).contains(&x) && (30..=33).contains(&y)),
+                "{name}"
+            );
+        }
+        // un point au centre
+        let point = [vtx(0.0, 0.0, 0.5, 0.5)];
+        textured_draw_ex(&mut r, pid, [1.0; 4], img, &point, false, 1);
+        let px = lit(&r.readback_rgba().unwrap());
+        assert!(!px.is_empty(), "point list : aucun pixel");
+        assert!(px.len() <= 4, "point list : {} pixels", px.len());
+        assert!(
+            px.iter()
+                .all(|&(x, y)| (30..=34).contains(&x) && (30..=34).contains(&y))
+        );
+    }
+
+    /// TRIANGLELIST_ADJ (12) : 6 sommets par triangle, seuls les sommets 0, 2, 4 sont rastérisés.
+    #[test]
+    fn native_triangle_list_with_adjacency_draws_the_primary_vertices() {
+        let Some((mut r, pid, img)) = topo_setup() else {
+            eprintln!("aucun GPU Vulkan : test ignoré");
+            return;
+        };
+        if !r.gpu.caps.has_geometry_shader {
+            return;
+        }
+        let adj = vtx(0.0, 0.0, 0.0, 0.0);
+        let verts = [
+            vtx(-1.0, -1.0, 0.0, 0.0),
+            adj,
+            vtx(3.0, -1.0, 2.0, 0.0),
+            adj,
+            vtx(-1.0, 3.0, 0.0, 2.0),
+            adj,
+        ];
+        textured_draw_ex(&mut r, pid, [1.0; 4], img, &verts, false, 12);
+        let buf = r.readback_rgba().unwrap();
+        let covered = buf.chunks(4).filter(|p| p[..3] != [0, 0, 0]).count();
+        assert_eq!(covered, 64 * 64, "triangle plein écran via adjacence");
+    }
+
+    #[test]
+    fn topology_table_and_variant_keys() {
+        use vk::PrimitiveTopology as T;
+        let want = [
+            (0, T::TRIANGLE_LIST),
+            (1, T::POINT_LIST),
+            (2, T::LINE_LIST),
+            (3, T::LINE_STRIP),
+            (4, T::TRIANGLE_LIST),
+            (5, T::TRIANGLE_STRIP),
+            (6, T::TRIANGLE_FAN),
+            (10, T::LINE_LIST_WITH_ADJACENCY),
+            (11, T::LINE_STRIP_WITH_ADJACENCY),
+            (12, T::TRIANGLE_LIST_WITH_ADJACENCY),
+            (13, T::TRIANGLE_STRIP_WITH_ADJACENCY),
+        ];
+        for (d, v) in want {
+            assert_eq!(d3d_topology_to_vk(d), Some(v), "{d}");
+        }
+        for d in [7, 8, 9, 14, 33, 64, 0x11, 0x1234] {
+            assert_eq!(d3d_topology_to_vk(d), None, "{d}");
+        }
+        // la liste de triangles simple n'a pas de variante ; le restart seul n'en crée pas
+        assert_eq!(variant_key_for(3, 4, false, false), None);
+        assert_eq!(variant_key_for(3, 0, false, true), None);
+        assert_eq!(variant_key_for(3, 33, false, true), None, "patch : repli");
+        // bandes : variante ; restart seulement pour bandes/éventail
+        let k = variant_key_for(3, 5, false, false).unwrap();
+        assert_eq!(
+            (k.pid, k.topology, k.rect, k.restart),
+            (3, T::TRIANGLE_STRIP.as_raw(), false, false)
+        );
+        assert!(variant_key_for(3, 5, false, true).unwrap().restart);
+        assert!(variant_key_for(3, 6, false, true).unwrap().restart);
+        assert!(
+            !variant_key_for(3, 2, false, true).unwrap().restart,
+            "line list : pas de restart"
+        );
+        assert_ne!(
+            variant_key_for(3, 5, false, true),
+            variant_key_for(3, 5, false, false)
+        );
+        assert_ne!(
+            variant_key_for(3, 5, false, false),
+            variant_key_for(9, 5, false, false)
+        );
+        // RECT_LIST : entrée TRIANGLE_LIST quelle que soit la topologie, sans restart
+        let r1 = variant_key_for(3, 0x11, true, true).unwrap();
+        assert_eq!(
+            (r1.topology, r1.rect, r1.restart),
+            (T::TRIANGLE_LIST.as_raw(), true, false)
+        );
+        assert_eq!(r1, variant_key_for(3, 5, true, false).unwrap());
+        assert!(topology_allows_restart(T::LINE_STRIP) && !topology_allows_restart(T::LINE_LIST));
     }
 
     #[test]
