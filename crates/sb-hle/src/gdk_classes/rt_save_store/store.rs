@@ -1077,7 +1077,7 @@ mod tests {
         let ctx = context(obj);
         let mut b = blk();
         assert_eq!(
-            vcall!(obj, 71, (usize, *const u8, *mut XAsyncBlock) -> HResult, ctx, b"9XYZ\0".as_ptr(), &mut b),
+            vcall!(obj, 71, (usize, *const u8, *mut XAsyncBlock) -> HResult, ctx, c"9XYZ".as_ptr().cast::<u8>(), &mut b),
             S_OK
         );
         let mut lic = usize::MAX;

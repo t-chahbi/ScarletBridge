@@ -2795,6 +2795,8 @@ enum RecordedOp {
         vb_views: Vec<Option<D3D12VertexBufferView>>,
         counts: (u32, u32, u32, u32),
         indexed: Option<(u32, i32)>,
+        /// `D3D_PRIMITIVE_TOPOLOGY` au moment du draw.
+        topology: u32,
     },
     /// `Dispatch` avec un PSO natif RDNA 2.
     NativeDispatch {
@@ -2856,6 +2858,7 @@ impl D3D12CmdListObject {
         if user_data.len() >= 3 && user_data[2] == 0 {
             user_data[2] = indexed.map_or(counts.2, |(_, base_v)| base_v as u32);
         }
+        native::log_topology_first_draw(n.topology, counts.0);
         Some(RecordedOp::NativeDraw {
             pso,
             pipeline_id,
@@ -2863,6 +2866,7 @@ impl D3D12CmdListObject {
             vb_views: n.vb_views.clone(),
             counts,
             indexed,
+            topology: n.topology,
         })
     }
 
@@ -3440,6 +3444,13 @@ extern "win64" fn cmdlist_set_compute_root_desc_table(
     if this.is_null() || base_gpu_handle == 0 {
         return;
     }
+    let dbg = std::env::var("SB_TRACE_LOCK").ok().as_deref() == Some("1");
+    if dbg {
+        sb_info!(
+            CHANNEL,
+            "desc_table enter this={this:p} root={root_param_idx} base={base_gpu_handle:#x}"
+        );
+    }
     // SAFETY: `this` valide.
     let cl = unsafe { &*this };
     cl.native
@@ -3451,6 +3462,9 @@ extern "win64" fn cmdlist_set_compute_root_desc_table(
         handle: base_gpu_handle as usize,
         slot,
     });
+    if dbg {
+        sb_info!(CHANNEL, "desc_table done root={root_param_idx}");
+    }
 }
 
 extern "win64" fn cmdlist_set_graphics_root_desc_table(
@@ -3935,6 +3949,17 @@ extern "win64" fn cmdlist_get_type(this: *mut D3D12CmdListObject) -> u32 {
     unsafe { (*this).list_type }
 }
 
+/// `IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY)` : mémorise la topologie dans la liste (suivie
+/// pour le chemin natif, voir `native::NativeListState::topology`).
+extern "win64" fn cmdlist_ia_set_primitive_topology(this: *mut D3D12CmdListObject, topology: u32) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `this` valide.
+    let cl = unsafe { &*this };
+    cl.native.lock().set_topology(topology);
+}
+
 /// Retourne `S_OK` (0 dans `RAX`) : sans effet pour les méthodes `void` (registre `RAX`
 /// volatile en ABI Win64) et sûr si un slot console renvoie un `HRESULT`.
 extern "win64" fn cmdlist_noop_void() -> HResult {
@@ -3961,7 +3986,7 @@ const fn build_cmdlist_vtbl() -> D3D12CmdListVtbl {
     slots[15] = vslot(cmdlist_copy_buffer_region as *const c_void);
     slots[16] = vslot(cmdlist_copy_texture_region as *const c_void);
     slots[17] = vslot(cmdlist_copy_resource as *const c_void);
-    slots[20] = vslot(cmdlist_noop_void as *const c_void); // IASetPrimitiveTopology
+    slots[20] = vslot(cmdlist_ia_set_primitive_topology as *const c_void); // IASetPrimitiveTopology
     slots[21] = vslot(cmdlist_rs_set_viewports as *const c_void);
     slots[22] = vslot(cmdlist_rs_set_scissor_rects as *const c_void);
     slots[25] = vslot(cmdlist_set_pipeline_state as *const c_void);
@@ -4078,7 +4103,7 @@ const fn build_console_cmdlist_vtbl() -> D3D12CmdListVtbl {
     slots[15] = vslot(cmdlist_copy_buffer_region as *const c_void);
     slots[16] = vslot(cmdlist_copy_texture_region as *const c_void);
     slots[17] = vslot(cmdlist_copy_resource as *const c_void);
-    slots[20] = vslot(cmdlist_noop_void as *const c_void); // IASetPrimitiveTopology
+    slots[20] = vslot(cmdlist_ia_set_primitive_topology as *const c_void); // IASetPrimitiveTopology
     slots[21] = vslot(cmdlist_rs_set_viewports as *const c_void);
     slots[22] = vslot(cmdlist_rs_set_scissor_rects as *const c_void);
     slots[25] = vslot(cmdlist_set_pipeline_state as *const c_void);
@@ -4202,8 +4227,15 @@ extern "win64" fn queue_execute_command_lists(
         let q = unsafe { &*this };
         let list_ptrs = unsafe { std::slice::from_raw_parts(lists, num_lists as usize) };
 
+        let dbg = std::env::var("SB_TRACE_LOCK").ok().as_deref() == Some("1");
+        if dbg {
+            sb_info!(CHANNEL, "ExecuteCommandLists enter lists={num_lists}");
+        }
         let mut render_cmds = Vec::new();
         let mut renderer = q.shared.renderer.lock();
+        if dbg {
+            sb_info!(CHANNEL, "ExecuteCommandLists renderer locked");
+        }
         let descs = q.shared.descriptors.lock().clone();
         let rtvs = q.shared.rtv_map.lock().clone();
         let rt_addrs = q.shared.rt_addr_to_key.lock().clone();
@@ -4277,7 +4309,17 @@ extern "win64" fn queue_execute_command_lists(
             }
             // SAFETY: `cl_ptr` vérifié comme `D3D12CmdListObject` créé par le bridge.
             let cl = unsafe { &*cl_ptr };
+            if dbg {
+                sb_info!(CHANNEL, "ExecuteCommandLists waiting ops {cl_ptr:p}");
+            }
             let ops = cl.ops.lock();
+            if dbg {
+                sb_info!(
+                    CHANNEL,
+                    "ExecuteCommandLists ops locked {cl_ptr:p} n={}",
+                    ops.len()
+                );
+            }
             let mut trace_graphics_pid: Option<usize> = None;
             for op in ops.iter() {
                 if trace_frame {
@@ -4583,6 +4625,7 @@ extern "win64" fn queue_execute_command_lists(
                         vb_views,
                         counts,
                         indexed,
+                        topology,
                     } => {
                         let (vs, ps) = {
                             let mut ctx = native::ResolveCtx {
@@ -4630,7 +4673,14 @@ extern "win64" fn queue_execute_command_lists(
                                 }
                             }
                         }
-                        render_cmds.push(native::draw_cmd(*pipeline_id, *counts, *indexed, vs, ps));
+                        render_cmds.push(native::draw_cmd(
+                            *pipeline_id,
+                            *counts,
+                            *indexed,
+                            native::topology_is_rect(*topology),
+                            vs,
+                            ps,
+                        ));
                     }
                     RecordedOp::NativeDispatch {
                         pso,

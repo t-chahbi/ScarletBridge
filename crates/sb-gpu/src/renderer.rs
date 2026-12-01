@@ -394,6 +394,8 @@ pub struct VulkanRenderer {
     compute_pipelines: Vec<Option<ComputePipeline>>,
     /// Pipelines graphiques natifs RDNA 2 (clé = identifiant dans `pipelines`).
     native_gfx: NativePipelines,
+    /// Variantes RECT_LIST (clé = identifiant de pipeline natif ; `None` = création impossible).
+    native_rect: HashMap<usize, Option<native::NativeRectPipeline>>,
     /// Pipelines compute natifs RDNA 2 (clé = identifiant dans `compute_pipelines`).
     native_cs: NativePipelines,
     native_images: Vec<Option<NativeImage>>,
@@ -600,6 +602,7 @@ impl VulkanRenderer {
             pipelines: Vec::new(),
             compute_pipelines: Vec::new(),
             native_gfx: NativePipelines::new(),
+            native_rect: HashMap::new(),
             native_cs: NativePipelines::new(),
             native_images: Vec::new(),
             native_fallback_storage: None,
@@ -2072,10 +2075,18 @@ impl VulkanRenderer {
                         if let (Some(set), Some(Some(gp))) =
                             (native_sets[i], self.pipelines.get(nd.pipeline_id))
                         {
+                            let pipe = if nd.rect_list {
+                                self.native_rect
+                                    .get(&nd.pipeline_id)
+                                    .and_then(|r| r.as_ref())
+                                    .map_or(gp.pipeline, |r| r.pipeline())
+                            } else {
+                                gp.pipeline
+                            };
                             dev.cmd_bind_pipeline(
                                 self.cmd_buf,
                                 vk::PipelineBindPoint::GRAPHICS,
-                                gp.pipeline,
+                                pipe,
                             );
                             dev.cmd_bind_descriptor_sets(
                                 self.cmd_buf,

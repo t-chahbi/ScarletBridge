@@ -5,6 +5,7 @@ pub mod dxbc_to_spirv;
 pub mod dxil;
 pub mod rdna2;
 pub mod rdna2_native;
+pub mod rect_gs;
 pub mod renderer;
 pub mod sdl3;
 pub mod shader;

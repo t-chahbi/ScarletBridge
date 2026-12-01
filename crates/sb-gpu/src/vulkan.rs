@@ -35,6 +35,8 @@ pub struct GpuCapabilities {
     pub has_swapchain: bool,
     pub has_bc_compression: bool,
     pub has_fill_mode_non_solid: bool,
+    /// `geometryShader` activé (émulation RECT_LIST des primitives console).
+    pub has_geometry_shader: bool,
     pub has_ray_tracing: bool,
     pub validation_enabled: bool,
     /// `subgroupSizeControl` activé : permet d'imposer la taille de vague d'un shader de calcul
@@ -148,6 +150,7 @@ impl GpuContext {
         let supported_features = unsafe { instance.get_physical_device_features(physical_device) };
         let has_bc_compression = supported_features.texture_compression_bc == vk::TRUE;
         let has_fill_mode_non_solid = supported_features.fill_mode_non_solid == vk::TRUE;
+        let has_geometry_shader = supported_features.geometry_shader == vk::TRUE;
 
         let dev_ext_props =
             unsafe { instance.enumerate_device_extension_properties(physical_device) }?;
@@ -196,6 +199,7 @@ impl GpuContext {
         let enabled_features = vk::PhysicalDeviceFeatures::default()
             .texture_compression_bc(has_bc_compression)
             .fill_mode_non_solid(has_fill_mode_non_solid)
+            .geometry_shader(has_geometry_shader)
             .depth_clamp(on(supported_features.depth_clamp))
             .independent_blend(supported_features.independent_blend == vk::TRUE)
             .sampler_anisotropy(supported_features.sampler_anisotropy == vk::TRUE)
@@ -276,6 +280,7 @@ impl GpuContext {
             has_swapchain,
             has_bc_compression,
             has_fill_mode_non_solid,
+            has_geometry_shader,
             has_ray_tracing,
             validation_enabled,
             has_subgroup_size_control,

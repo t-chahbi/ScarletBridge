@@ -114,6 +114,36 @@ des liaisons **réellement utilisées** par les modules (user data = binding 0 ;
 lit ses sommets par V#). Les ressources voyagent dans `RenderCommand::NativeDraw` / `dispatch_native`. Un CS
 qui modifie EXEC impose la taille de sous-groupe (`subgroupSizeControl`) ou est refusé.
 
+## 4 bis. Topologies et primitive RECT_LIST de console
+
+**Suivi.** `IASetPrimitiveTopology` (slot 20 des vtables de liste PC et console) mémorise la valeur
+`D3D_PRIMITIVE_TOPOLOGY` (u32) dans `NativeListState::topology` ; chaque `NativeDraw` enregistré la
+capture (`RecordedOp::NativeDraw::topology`) et la transmet au renderer (`NativeDrawCmd::rect_list`).
+Journaux : `topologie N vue (nom)` (une fois par valeur), `premier draw natif en topologie N (nom) :
+V sommet(s)` (une fois par valeur), `topologie 0x… vue (inconnue/console)` en warn. Valeurs standard : 1
+point, 2 line list, 3 line strip, 4 tri list, 5 tri strip, 6 tri fan, 10-13 adjacences, 33..64 patch
+lists (0 = non définie). Les topologies standard autres que la liste de triangles ne sont **pas**
+émulées par le chemin natif (liste de triangles utilisée, avertissement unique).
+
+**Sélection RECT_LIST.** Une topologie est une RECT_LIST si elle figure dans `SB_RECTLIST_TOPOLOGY=n[,m]`
+(décimal ou `0x…`) ou si elle n'est pas une valeur D3D standard (auto-détection, avertissement
+`topologie console N traitée comme RECT_LIST (SB_RECTLIST_TOPOLOGY=… pour changer)`).
+`SB_RECTLIST_TOPOLOGY=none` désactive l'auto-détection.
+
+**Émulation.** Pipeline `TRIANGLE_LIST` + **shader de géométrie généré** (`sb-gpu/src/rect_gs.rs`,
+SPIR-V assemblé à la main, capability `Geometry`, entrée `triangles`, sortie `triangle_strip` à 4
+sommets), créé à la demande à la première RECT_LIST d'un pipeline (VS + GS + PS, même layout de
+descripteurs) et mémorisé. L'interface du GS est celle des sorties du VS traduit (`ProgramInfo::vs_params` :
+`Position` + un `vec4` par `paramN`). Pour chaque triplet `(v0, v1, v2)` il émet `v0, v1, v2, v3` avec
+`v3 = v1 + v2 − v0` pour toutes les sorties ; les varyings entiers/`flat` (supportés par le générateur)
+sont copiés de `v0`. Sémantique : `v0` est le coin pivot (adjacent à `v1` et `v2`), comme dans les blits
+RADV/radeonsi (`(-1,-1), (-1,1), (1,-1)` → 4e coin `(1,1)`) ; le matériel ne cull pas les rectangles : la
+variante désactive le culling. Si `geometryShader` est absent (feature activée à la création du
+device) ou si la création échoue : message clair et repli sur le triangle simple.
+Limites : un seul rectangle par triplet (`vertex_count` multiple de 3), le profondeur/clip des sommets
+suit l'extrapolation linéaire (pas de `clip_distance`/`point_size`), les varyings du VS sont tous
+supposés `f32` (le traducteur RDNA 2 n'émet que des `vec4` flottants).
+
 ## 5. Limites
 
 * T# : 2D, 2D array, 3D (mip 0, couche de base 0) ; formats GFX10 56/57/60/61/130 (RGBA8), 71, 77, 29, 22,

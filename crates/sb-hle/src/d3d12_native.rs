@@ -221,6 +221,143 @@ pub(crate) struct NativeListState {
     pub cs_pso: Option<(usize, Arc<NativePso>)>,
     /// Vues de Vertex Buffers liées via `IASetVertexBuffers` (table V# implicite `s[0:1]` du VS).
     pub vb_views: Vec<Option<D3D12VertexBufferView>>,
+    /// Dernière `D3D_PRIMITIVE_TOPOLOGY` fixée par `IASetPrimitiveTopology` (0 = non définie).
+    pub topology: u32,
+}
+
+// ==================== Topologies ====================
+
+/// Nom d'une topologie `D3D_PRIMITIVE_TOPOLOGY` standard ; `None` pour une valeur inconnue /
+/// console.
+pub(crate) fn topology_name(t: u32) -> Option<String> {
+    Some(match t {
+        0 => "UNDEFINED".into(),
+        1 => "POINTLIST".into(),
+        2 => "LINELIST".into(),
+        3 => "LINESTRIP".into(),
+        4 => "TRIANGLELIST".into(),
+        5 => "TRIANGLESTRIP".into(),
+        6 => "TRIANGLEFAN (émulé)".into(),
+        10 => "LINELIST_ADJ".into(),
+        11 => "LINESTRIP_ADJ".into(),
+        12 => "TRIANGLELIST_ADJ".into(),
+        13 => "TRIANGLESTRIP_ADJ".into(),
+        33..=64 => format!("{}_CONTROL_POINT_PATCHLIST", t - 32),
+        _ => return None,
+    })
+}
+
+/// Sélection RECT_LIST : valeurs explicites (`SB_RECTLIST_TOPOLOGY=n[,m]`) et auto-détection des
+/// valeurs non standard (désactivée par `SB_RECTLIST_TOPOLOGY=none`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RectSelection {
+    pub explicit: Vec<u32>,
+    pub auto: bool,
+}
+
+impl RectSelection {
+    /// Analyse la valeur de `SB_RECTLIST_TOPOLOGY` (`None` = variable absente). Entiers décimaux ou
+    /// `0x…` séparés par des virgules ; `none` désactive l'auto-détection ; les éléments invalides
+    /// sont ignorés.
+    pub fn parse(var: Option<&str>) -> Self {
+        let mut sel = Self {
+            explicit: Vec::new(),
+            auto: true,
+        };
+        let Some(v) = var else { return sel };
+        if v.trim().eq_ignore_ascii_case("none") {
+            sel.auto = false;
+            return sel;
+        }
+        for part in v.split(',') {
+            let p = part.trim();
+            let n = p
+                .strip_prefix("0x")
+                .or_else(|| p.strip_prefix("0X"))
+                .map_or_else(
+                    || p.parse::<u32>().ok(),
+                    |h| u32::from_str_radix(h, 16).ok(),
+                );
+            if let Some(n) = n {
+                sel.explicit.push(n);
+            }
+        }
+        sel
+    }
+
+    /// `true` si la topologie `t` doit être émulée comme RECT_LIST.
+    pub fn is_rect(&self, t: u32) -> bool {
+        self.explicit.contains(&t) || (self.auto && topology_name(t).is_none())
+    }
+}
+
+fn rect_selection() -> &'static RectSelection {
+    static SEL: std::sync::OnceLock<RectSelection> = std::sync::OnceLock::new();
+    SEL.get_or_init(|| RectSelection::parse(std::env::var("SB_RECTLIST_TOPOLOGY").ok().as_deref()))
+}
+
+/// Un draw natif avec cette topologie est-il une RECT_LIST ? (avertit une fois par valeur
+/// console traitée automatiquement).
+pub(crate) fn topology_is_rect(t: u32) -> bool {
+    let sel = rect_selection();
+    let rect = sel.is_rect(t);
+    if rect && !sel.explicit.contains(&t) {
+        static WARNED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let mut w = WARNED.lock();
+        if !w.contains(&t) {
+            w.push(t);
+            sb_warn!(
+                CHANNEL,
+                "topologie console {t:#x} traitée comme RECT_LIST (SB_RECTLIST_TOPOLOGY=… pour changer, =none pour désactiver)"
+            );
+        }
+    }
+    rect
+}
+
+/// Journalise (une fois par valeur) une topologie vue par `IASetPrimitiveTopology`.
+pub(crate) fn log_topology_seen(t: u32) {
+    static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
+    if seen.contains(&t) {
+        return;
+    }
+    seen.push(t);
+    match topology_name(t) {
+        Some(n) => sb_info!(CHANNEL, "topologie {t} vue ({n})"),
+        None => sb_warn!(CHANNEL, "topologie {t:#x} vue (inconnue/console)"),
+    }
+    if let Some(n) = topology_name(t)
+        && !matches!(t, 0 | 4)
+        && !rect_selection().explicit.contains(&t)
+    {
+        sb_warn!(
+            CHANNEL,
+            "topologie {t} ({n}) : non émulée par le chemin natif (liste de triangles utilisée)"
+        );
+    }
+}
+
+/// Journalise (une fois par valeur) le nombre de sommets du premier draw natif utilisant `t`.
+pub(crate) fn log_topology_first_draw(t: u32, vertex_count: u32) {
+    static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
+    if !seen.contains(&t) {
+        seen.push(t);
+        sb_info!(
+            CHANNEL,
+            "premier draw natif en topologie {t} ({}) : {vertex_count} sommet(s)",
+            topology_name(t).unwrap_or_else(|| "inconnue/console".into())
+        );
+    }
+}
+
+impl NativeListState {
+    /// `IASetPrimitiveTopology` : mémorise la valeur et la journalise.
+    pub fn set_topology(&mut self, t: u32) {
+        self.topology = t;
+        log_topology_seen(t);
+    }
 }
 
 impl NativeListState {
@@ -1967,6 +2104,7 @@ pub(crate) fn draw_cmd(
     pipeline_id: usize,
     counts: (u32, u32, u32, u32),
     indexed: Option<(u32, i32)>,
+    rect_list: bool,
     vs: ResolvedStage,
     ps: ResolvedStage,
 ) -> RenderCommand {
@@ -1977,6 +2115,7 @@ pub(crate) fn draw_cmd(
         first_vertex: counts.2,
         first_instance: counts.3,
         indexed,
+        rect_list,
         vs: vs.state,
         ps: ps.state,
     }))
@@ -2122,11 +2261,9 @@ mod tests {
     fn format_and_swizzle_conversions() {
         assert_eq!(gfx10_to_vk_format(56), Some(vk::Format::R8G8B8A8_UNORM));
         assert_eq!(gfx10_to_vk_format(130), Some(vk::Format::R8G8B8A8_SRGB));
-        assert_eq!(
-            gfx10_to_vk_format(1),
-            None,
-            "R8 : empreinte mémoire non garantie"
-        );
+        // R8 est désormais mappé (commit antérieur) ; un format inconnu reste refusé.
+        assert_eq!(gfx10_to_vk_format(1), Some(vk::Format::R8_UNORM));
+        assert_eq!(gfx10_to_vk_format(250), None);
         let sw = swizzle_to_vk([SEL_Z, SEL_Y, SEL_X, SEL_ONE]);
         assert_eq!(
             sw,
@@ -2551,6 +2688,56 @@ mod tests {
             return;
         };
         assert!(out.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn topology_names_and_rect_selection() {
+        assert_eq!(topology_name(4).as_deref(), Some("TRIANGLELIST"));
+        assert_eq!(
+            topology_name(35).as_deref(),
+            Some("3_CONTROL_POINT_PATCHLIST")
+        );
+        for t in [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 33, 64] {
+            assert!(topology_name(t).is_some(), "{t}");
+        }
+        for t in [7, 9, 14, 32, 65, 0x1234, 0x11] {
+            assert!(topology_name(t).is_none(), "{t}");
+        }
+        // auto-détection : seules les valeurs non standard sont des RECT_LIST
+        let auto = RectSelection::parse(None);
+        assert!(auto.is_rect(0x11) && auto.is_rect(0x1234));
+        assert!(!auto.is_rect(4) && !auto.is_rect(5) && !auto.is_rect(0));
+        // liste explicite (décimal et hexadécimal), l'auto-détection reste active
+        let sel = RectSelection::parse(Some("5, 0x10 ,zz"));
+        assert_eq!(sel.explicit, vec![5, 0x10]);
+        assert!(sel.is_rect(5) && sel.is_rect(16) && sel.is_rect(0x1234) && !sel.is_rect(4));
+        // none : plus d'auto-détection
+        let none = RectSelection::parse(Some("none"));
+        assert!(!none.auto && !none.is_rect(0x1234));
+        // none n'empêche pas une valeur explicite ultérieure (autre variable) : liste seule
+        let only = RectSelection::parse(Some("0x11"));
+        assert!(only.is_rect(0x11));
+    }
+
+    #[test]
+    fn ia_set_primitive_topology_is_tracked_in_the_list_object() {
+        let _serial = crate::d3d12_xs::test_serial();
+        let Some(dev) = make_device() else {
+            return;
+        };
+        let cl = make_cmdlist(dev);
+        let cl_obj = cl.cast::<D3D12CmdListObject>();
+        // SAFETY: `cl_obj` est un `D3D12CmdListObject` créé par `make_cmdlist`.
+        let topo = || unsafe { (*cl_obj).native.lock().topology };
+        assert_eq!(topo(), 0);
+        cmdlist_ia_set_primitive_topology(cl_obj, 4);
+        assert_eq!(topo(), 4);
+        cmdlist_ia_set_primitive_topology(cl_obj, 0x1234);
+        assert_eq!(topo(), 0x1234);
+        // `NativeListState::set_topology` fait de même (liste console : même fonction)
+        let mut st = NativeListState::default();
+        st.set_topology(5);
+        assert_eq!(st.topology, 5);
     }
 
     #[test]

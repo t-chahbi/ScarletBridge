@@ -151,6 +151,11 @@ Voir `docs/rdna2_pipeline.md` (modèle de liaison) et `docs/rdna2.md` (traducteu
   (`SetXRootDescriptorTable`, `…32BitConstant[s]`, `…ConstantBufferView`, `…ShaderResourceView/UnorderedAccessView`)
   compactés en 32 user-SGPR (`pack_user_sgprs`) ; au `ExecuteCommandLists`, V#/T#/S# **lus dans les mots matériels**
   des handles, résolus vers tampons / images (cache adresse+format+dimensions+hachage) / échantillonneurs.
+- Topologies : `IASetPrimitiveTopology` suivi par liste (`NativeListState::topology`) et transmis à chaque draw natif ;
+  une topologie listée dans `SB_RECTLIST_TOPOLOGY=n[,m]` ou non standard (valeur console) est une **RECT_LIST** (3
+  sommets = 3 coins, 4e = v1+v2−v0), émulée par un shader de géométrie SPIR-V généré (`sb-gpu/src/rect_gs.rs`,
+  variante de pipeline créée à la demande, culling désactivé, repli triangle sans `geometryShader`) ;
+  `SB_RECTLIST_TOPOLOGY=none` désactive l'auto-détection. Voir `docs/rdna2_pipeline.md` §4 bis.
 
 **Limites** : T# 2D mip 0 et formats RGBA8/RGBA16F/RGBA32F/RG16F/R32 seulement ; pas d'images de stockage, de MRT
 ni de `DrawIndexed` natif ; V# par copie entrante (sortante pour les dispatch) ; signature racine ≤ 32 user-SGPR ;

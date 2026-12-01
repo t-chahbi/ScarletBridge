@@ -103,6 +103,9 @@ pub struct NativeDrawCmd {
     pub first_vertex: u32,
     pub first_instance: u32,
     pub indexed: Option<(u32, i32)>,
+    /// Primitive RECT_LIST de console (3 sommets = 3 coins d'un rectangle) : émulée par un shader
+    /// de géométrie (`crate::rect_gs`), voir `docs/rdna2_pipeline.md`.
+    pub rect_list: bool,
     pub vs: NativeStageState,
     pub ps: NativeStageState,
 }
@@ -178,6 +181,8 @@ struct NativeStageInfo {
     meta: NativeShaderMeta,
     bindings: Vec<NativeBindingUse>,
     inline_samplers: Vec<(u32, NativeSamplerDesc)>,
+    /// Emplacements `paramN` écrits par un VS (interface du shader de géométrie RECT_LIST).
+    vs_params: Vec<u32>,
 }
 
 /// Décode les champs d'adressage et de filtrage d'un descripteur `S#` GFX10/RDNA 2 (4 dwords)
@@ -224,6 +229,34 @@ pub(crate) struct NativePipelineInfo {
     gpu: Arc<GpuContext>,
     set_layout: vk::DescriptorSetLayout,
     stages: Vec<NativeStageInfo>,
+    /// Sources de la variante RECT_LIST (pipelines graphiques seulement).
+    rect: Option<RectSource>,
+}
+
+/// SPIR-V et configuration nécessaires pour créer (à la demande) la variante RECT_LIST.
+struct RectSource {
+    vs_spv: Vec<u32>,
+    ps_spv: Vec<u32>,
+    cfg: GraphicsPipelineConfig,
+}
+
+/// Variante RECT_LIST d'un pipeline natif (VS + GS généré + PS, culling désactivé).
+pub(crate) struct NativeRectPipeline {
+    gpu: Arc<GpuContext>,
+    pipeline: vk::Pipeline,
+}
+
+impl NativeRectPipeline {
+    pub(crate) fn pipeline(&self) -> vk::Pipeline {
+        self.pipeline
+    }
+}
+
+impl Drop for NativeRectPipeline {
+    fn drop(&mut self) {
+        // SAFETY: pipeline créé par `ensure_native_rect_pipeline`, GPU inactif au démontage.
+        unsafe { self.gpu.device.destroy_pipeline(self.pipeline, None) };
+    }
 }
 
 impl Drop for NativePipelineInfo {
@@ -317,6 +350,7 @@ fn load_stage(blob: &[u8], want: NativeStage) -> Result<(NativeStageInfo, Vec<u3
             meta: sh.meta,
             bindings: t.bindings,
             inline_samplers,
+            vs_params: t.info.vs_params.clone(),
         },
         t.spirv,
         t.info.uses_exec_mask,
@@ -752,6 +786,11 @@ impl VulkanRenderer {
         let info = NativePipelineInfo {
             gpu: Arc::clone(&self.gpu),
             set_layout,
+            rect: Some(RectSource {
+                vs_spv: vs_spv.clone(),
+                ps_spv: ps_spv.clone(),
+                cfg: cfg.clone(),
+            }),
             stages: vec![vs_info, ps_info],
         };
         let dev = &self.gpu.device;
@@ -851,6 +890,7 @@ impl VulkanRenderer {
         let info = NativePipelineInfo {
             gpu: Arc::clone(&self.gpu),
             set_layout,
+            rect: None,
             stages: vec![cs_info],
         };
         let dev = &self.gpu.device;
@@ -1373,6 +1413,109 @@ impl VulkanRenderer {
         }
     }
 
+    /// Crée (une seule fois par pipeline) la variante RECT_LIST : VS + GS généré + PS en
+    /// `TRIANGLE_LIST`, culling désactivé. Sans `geometryShader` ou en cas d'échec, `None` est
+    /// mémorisé (avertissement unique) et le dessin retombe sur le triangle simple.
+    fn ensure_native_rect_pipeline(&mut self, pid: usize) {
+        if self.native_rect.contains_key(&pid) {
+            return;
+        }
+        let built = self.build_native_rect_pipeline(pid);
+        match &built {
+            Ok(_) => sb_info!(
+                "renderer",
+                "pipeline natif #{pid} : variante RECT_LIST (shader de géométrie) créée"
+            ),
+            Err(e) => sb_warn!(
+                "renderer",
+                "pipeline natif #{pid} : RECT_LIST non émulé ({e}) ; repli sur TRIANGLE_LIST (rectangle incomplet)"
+            ),
+        }
+        self.native_rect.insert(pid, built.ok());
+    }
+
+    fn build_native_rect_pipeline(&self, pid: usize) -> Result<NativeRectPipeline, String> {
+        if !self.gpu.caps.has_geometry_shader {
+            return Err("le GPU n'offre pas geometryShader".into());
+        }
+        let info = self.native_gfx.get(&pid).ok_or("pipeline natif inconnu")?;
+        let src = info.rect.as_ref().ok_or("sources du pipeline absentes")?;
+        let layout = self
+            .pipelines
+            .get(pid)
+            .and_then(|p| p.as_ref())
+            .map(|p| p.layout)
+            .ok_or("layout de pipeline absent")?;
+        let mut params = info.stages[0].vs_params.clone();
+        params.sort_unstable();
+        params.dedup();
+        let varyings: Vec<crate::rect_gs::GsVarying> = params
+            .iter()
+            .map(|&location| crate::rect_gs::GsVarying {
+                location,
+                flat_uint: false,
+            })
+            .collect();
+        let gs_spv = crate::rect_gs::rect_list_geometry_shader(&varyings);
+        let mut cfg = src.cfg.clone();
+        cfg.topology = vk::PrimitiveTopology::TRIANGLE_LIST;
+        cfg.cull_mode = vk::CullModeFlags::NONE;
+        let dev = &self.gpu.device;
+        let mk = |code: &[u32], what: &str| {
+            // SAFETY: création d'un module depuis du SPIR-V généré/traduit.
+            unsafe {
+                dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None)
+            }
+            .map_err(|e| format!("vkCreateShaderModule({what}) : {e}"))
+        };
+        let vs = mk(&src.vs_spv, "VS")?;
+        let gs = match mk(&gs_spv, "GS RECT_LIST") {
+            Ok(m) => m,
+            Err(e) => {
+                // SAFETY: module créé ci-dessus, non utilisé.
+                unsafe { dev.destroy_shader_module(vs, None) };
+                return Err(e);
+            }
+        };
+        let ps = match mk(&src.ps_spv, "PS") {
+            Ok(m) => m,
+            Err(e) => {
+                // SAFETY: modules créés ci-dessus, non utilisés.
+                unsafe {
+                    dev.destroy_shader_module(vs, None);
+                    dev.destroy_shader_module(gs, None);
+                }
+                return Err(e);
+            }
+        };
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vs)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::GEOMETRY)
+                .module(gs)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(ps)
+                .name(c"main"),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let res = self.create_gfx_pipeline_raw(&stages, &vertex_input, layout, &cfg);
+        // SAFETY: modules détruits après la création du pipeline.
+        unsafe {
+            dev.destroy_shader_module(vs, None);
+            dev.destroy_shader_module(gs, None);
+            dev.destroy_shader_module(ps, None);
+        }
+        Ok(NativeRectPipeline {
+            gpu: Arc::clone(&self.gpu),
+            pipeline: res?,
+        })
+    }
+
     /// Prépare les sets d'une série de `NativeDraw` d'un batch (appelé avant l'enregistrement).
     pub(crate) fn native_prepare_draws(
         &mut self,
@@ -1395,6 +1538,13 @@ impl VulkanRenderer {
         };
         if let Err(e) = self.ensure_native_fallback_storage() {
             sb_warn!("renderer", "image de repli de stockage : {e}");
+        }
+        for c in commands {
+            if let RenderCommand::NativeDraw(nd) = c
+                && nd.rect_list
+            {
+                self.ensure_native_rect_pipeline(nd.pipeline_id);
+            }
         }
         for (i, c) in commands.iter().enumerate() {
             let RenderCommand::NativeDraw(nd) = c else {
@@ -1701,6 +1851,7 @@ impl VulkanRenderer {
 
     /// Détruit les pipelines natifs et les images natives (appelé par `Drop`).
     pub(crate) fn native_teardown(&mut self) {
+        self.native_rect.clear();
         self.native_gfx.clear();
         self.native_cs.clear();
         self.native_images.clear();
@@ -2063,6 +2214,17 @@ mod tests {
             [3.0, -1.0, 0.0, 1.0, 2.0, 0.0, 0.0, 1.0],
             [-1.0, 3.0, 0.0, 1.0, 0.0, 2.0, 0.0, 1.0],
         ];
+        textured_draw_ex(r, pid, tint, img, &verts, false);
+    }
+
+    fn textured_draw_ex(
+        r: &mut VulkanRenderer,
+        pid: usize,
+        tint: [f32; 4],
+        img: usize,
+        verts: &[[f32; 8]; 3],
+        rect_list: bool,
+    ) {
         let vb: Vec<u8> = verts.iter().flat_map(|v| f32s(v)).collect();
         let mut ps_user = vec![0u32; 4];
         ps_user.extend(tint.iter().map(|f| f.to_bits()));
@@ -2074,6 +2236,7 @@ mod tests {
             first_vertex: 0,
             first_instance: 0,
             indexed: None,
+            rect_list,
             vs: NativeStageState {
                 user_data: vec![0, 0],
                 bindings: vec![NativeBinding::Buffer(vb)],
@@ -2099,6 +2262,68 @@ mod tests {
             RenderCommand::NativeDraw(Box::new(cmd)),
         ])
         .unwrap();
+    }
+
+    /// RECT_LIST : 3 sommets (coin pivot v0, v1, v2) -> rectangle plein écran (4 coins couverts) ;
+    /// le même draw en liste de triangles ne couvre que la moitié (diagonale).
+    #[test]
+    fn native_rect_list_three_vertices_cover_the_whole_screen() {
+        let Some(mut r) = renderer(64, 64) else {
+            eprintln!("aucun GPU Vulkan : test ignoré");
+            return;
+        };
+        if !r.gpu.caps.has_geometry_shader {
+            eprintln!("geometryShader absent : test ignoré");
+            return;
+        }
+        let pid = r
+            .create_native_graphics_pipeline(
+                &samples::vs_textured().to_bytes(),
+                &samples::ps_tint().to_bytes(),
+                &GraphicsPipelineConfig::default(),
+            )
+            .unwrap();
+        let texels: [[u8; 4]; 4] = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 255, 255],
+        ];
+        let data: Vec<u8> = texels.iter().flatten().copied().collect();
+        let img = r
+            .create_native_image(2, 2, vk::Format::R8G8B8A8_UNORM, &data)
+            .unwrap();
+        // pivot (-1,-1), puis (1,-1) et (-1,1) : le 4e sommet (1,1) est extrapolé
+        let verts: [[f32; 8]; 3] = [
+            [-1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+        ];
+        let px = |buf: &[u8], x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        textured_draw_ex(&mut r, pid, [1.0; 4], img, &verts, true);
+        let buf = r.readback_rgba().unwrap();
+        assert_eq!(px(&buf, 2, 61), [255, 0, 0, 255], "bas-gauche");
+        assert_eq!(px(&buf, 61, 61), [0, 255, 0, 255], "bas-droite");
+        assert_eq!(px(&buf, 2, 2), [0, 0, 255, 255], "haut-gauche");
+        assert_eq!(
+            px(&buf, 61, 2),
+            [255, 255, 255, 255],
+            "haut-droite (4e sommet)"
+        );
+        let covered = buf.chunks(4).filter(|p| p[..3] != [0, 0, 0]).count();
+        assert_eq!(covered, 64 * 64, "tous les pixels couverts");
+        // Même draw en simple triangle : la moitié seulement (le coin haut-droit reste noir).
+        textured_draw_ex(&mut r, pid, [1.0; 4], img, &verts, false);
+        let buf = r.readback_rgba().unwrap();
+        assert_eq!(
+            px(&buf, 61, 2)[..3],
+            [0, 0, 0],
+            "triangle : coin opposé non rempli"
+        );
+        assert_eq!(px(&buf, 2, 61), [255, 0, 0, 255]);
     }
 
     #[test]
