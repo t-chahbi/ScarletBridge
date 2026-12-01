@@ -1257,6 +1257,77 @@ mod win_impl {
             println!(
                 "[rdna2_native] TRIANGLESTRIP (topologie 5, 4 sommets) : quad plein écran, 4 coins vérifiés"
             );
+
+            // 5e passe : RECT_LIST dont le pivot n'est pas v0. Coins écran (0,0)=haut-gauche,
+            // (0,H)=bas-gauche, (W,H)=bas-droite ; le GS détecte l'angle droit.
+            let tl = [-1.0f32, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+            let bl = [-1.0f32, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+            let br = [1.0f32, -1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0];
+            let cases: [(&str, [&[f32; 8]; 3]); 2] = [
+                ("(0,0),(0,H),(W,H)", [&tl, &bl, &br]),
+                ("(W,H),(0,H),(0,0)", [&br, &bl, &tl]),
+            ];
+            for (name, vs3) in cases {
+                let v: Vec<f32> = vs3.iter().flat_map(|c| c.iter().copied()).collect();
+                write_resource(vb4, &f32s(&v));
+                let cl5 = ctx.cmd_list();
+                let set_pso: extern "win64" fn(*mut c_void, *mut c_void) = vtbl_fn(cl5, 25);
+                let set_rs: extern "win64" fn(*mut c_void, *mut c_void) = vtbl_fn(cl5, 30);
+                let set_table: extern "win64" fn(*mut c_void, u32, u64) = vtbl_fn(cl5, 32);
+                let set_consts: extern "win64" fn(*mut c_void, u32, u32, *const u32, u32) =
+                    vtbl_fn(cl5, 36);
+                let set_topology: extern "win64" fn(*mut c_void, u32) = vtbl_fn(cl5, 20);
+                let clear: extern "win64" fn(
+                    *mut c_void,
+                    usize,
+                    *const [f32; 4],
+                    u32,
+                    *const c_void,
+                ) = vtbl_fn(cl5, 48);
+                let draw: extern "win64" fn(*mut c_void, u32, u32, u32, u32) = vtbl_fn(cl5, 12);
+                let copy: extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) =
+                    vtbl_fn(cl5, 17);
+                clear(cl5, 0, &[0.0, 0.0, 0.0, 1.0], 0, ptr::null());
+                set_pso(cl5, pso);
+                set_rs(cl5, rs);
+                set_table(cl5, 0, gpu);
+                set_table(cl5, 1, sgpu);
+                set_consts(cl5, 2, 4, [1.0f32.to_bits(); 4].as_ptr(), 0);
+                set_topology(cl5, 0x11);
+                draw(cl5, 3, 1, 0, 0);
+                copy(cl5, rb, backbuffer);
+                ctx.execute_and_wait(cl5);
+                let pixels = read_resource(rb, W * W * 4);
+                let covered = pixels.chunks(4).filter(|p| p[..3] != [0, 0, 0]).count();
+                let at = |x: usize, y: usize| {
+                    let i = (y * W + x) * 4;
+                    [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+                };
+                println!(
+                    "[rdna2_native] RECT_LIST {name} : {covered}/{} pixels couverts",
+                    W * W
+                );
+                let ok = covered == W * W
+                    && [
+                        ((2, 61), texels[0]),
+                        ((61, 61), texels[1]),
+                        ((2, 2), texels[2]),
+                        ((61, 2), texels[3]),
+                    ]
+                    .iter()
+                    .all(|&((x, y), want)| {
+                        at(x, y).iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1)
+                    });
+                if !ok {
+                    println!(
+                        "[rdna2_native] ECHEC RECT_LIST {name} : rectangle incomplet (pivot mal détecté)"
+                    );
+                    return false;
+                }
+            }
+            println!(
+                "[rdna2_native] RECT_LIST à pivot détecté : (0,0),(0,H),(W,H) et (W,H),(0,H),(0,0) couvrent le rectangle"
+            );
             true
         }
     }

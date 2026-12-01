@@ -2649,6 +2649,57 @@ mod tests {
         assert!(topology_allows_restart(T::LINE_STRIP) && !topology_allows_restart(T::LINE_LIST));
     }
 
+    /// RECT_LIST : pour chacun des 6 ordres des trois coins (et chaque choix de 3 coins sur 4)
+    /// d'un rectangle plein écran, le pivot est détecté par le GS et tout le rectangle est couvert.
+    #[test]
+    fn native_rect_list_covers_the_rectangle_for_every_corner_order() {
+        let Some((mut r, pid, img)) = topo_setup() else {
+            eprintln!("aucun GPU Vulkan : test ignoré");
+            return;
+        };
+        if !r.gpu.caps.has_geometry_shader {
+            return;
+        }
+        // coins NDC avec leur uv (bas-gauche rouge, bas-droite vert, haut-gauche bleu, haut-droite blanc)
+        let corners = [
+            vtx(-1.0, -1.0, 0.0, 0.0),
+            vtx(1.0, -1.0, 1.0, 0.0),
+            vtx(1.0, 1.0, 1.0, 1.0),
+            vtx(-1.0, 1.0, 0.0, 1.0),
+        ];
+        let px = |buf: &[u8], x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let perms = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for skip in 0..4usize {
+            let triple: Vec<usize> = (0..4).filter(|&c| c != skip).collect();
+            for perm in perms {
+                let verts = [
+                    corners[triple[perm[0]]],
+                    corners[triple[perm[1]]],
+                    corners[triple[perm[2]]],
+                ];
+                textured_draw_ex(&mut r, pid, [1.0; 4], img, &verts, true, 0x11);
+                let buf = r.readback_rgba().unwrap();
+                let covered = buf.chunks(4).filter(|p| p[..3] != [0, 0, 0]).count();
+                let tag = format!("coins sans #{skip}, ordre {perm:?}");
+                assert_eq!(covered, 64 * 64, "{tag} : rectangle incomplet");
+                assert_eq!(px(&buf, 2, 61), [255, 0, 0, 255], "{tag} bas-gauche");
+                assert_eq!(px(&buf, 61, 61), [0, 255, 0, 255], "{tag} bas-droite");
+                assert_eq!(px(&buf, 2, 2), [0, 0, 255, 255], "{tag} haut-gauche");
+                assert_eq!(px(&buf, 61, 2), [255, 255, 255, 255], "{tag} haut-droite");
+            }
+        }
+    }
+
     #[test]
     fn native_graphics_textured_triangle_with_root_constant_tint() {
         let Some(mut r) = renderer(64, 64) else {

@@ -148,13 +148,22 @@ les PSO FSPX compute/graphique sans descripteur D3D12 gardent le restart désact
 SPIR-V assemblé à la main, capability `Geometry`, entrée `triangles`, sortie `triangle_strip` à 4
 sommets), créé à la demande à la première RECT_LIST d'un pipeline (VS + GS + PS, même layout de
 descripteurs) et mémorisé. L'interface du GS est celle des sorties du VS traduit (`ProgramInfo::vs_params` :
-`Position` + un `vec4` par `paramN`). Pour chaque triplet `(v0, v1, v2)` il émet `v0, v1, v2, v3` avec
-`v3 = v1 + v2 − v0` pour toutes les sorties ; les varyings entiers/`flat` (supportés par le générateur)
-sont copiés de `v0`. Sémantique : `v0` est le coin pivot (adjacent à `v1` et `v2`), comme dans les blits
-RADV/radeonsi (`(-1,-1), (-1,1), (1,-1)` → 4e coin `(1,1)`) ; le matériel ne cull pas les rectangles : la
-variante désactive le culling. Si `geometryShader` est absent (feature activée à la création du
-device) ou si la création échoue : message clair et repli sur le triangle simple.
-Limites RECT_LIST : un seul rectangle par triplet (`vertex_count` multiple de 3), le profondeur/clip des sommets
+`Position` + un `vec4` par `paramN`).
+
+**Règle de pivot (détectée, jamais supposée).** L'ordre des trois coins n'est pas garanti : un titre console
+envoie `(0,0), (0,H), (W,H)` (pivot = `v1`), ce qu'un GS supposant `v0` pivot rendait en un seul triangle
+(`v3 = v1+v2−v0 = (W,2H)` hors écran). Le rectangle étant aligné sur les axes, le **pivot `p` est le coin à
+angle droit** : en espace écran (`x/w`, `y/w`), le sommet minimisant `|(a−p)·(b−p)|` parmi `v0, v1, v2`
+(égalité → indice le plus bas ; `w <= 0` ou NaN sur un sommet → pivot `v0`). Avec `a`, `b` les deux autres
+sommets dans leur ordre d'origine, le GS émet le strip `p, a, b, c` (triangles `(p,a,b)` et `(a,c,b)`) avec
+`c = a + b − p` pour **toutes** les sorties (position et varyings) ; les varyings entiers/`flat` (gérés par
+le générateur) sont copiés du pivot. La sélection est faite par `OpSelect` (conditions vectorielles, SPIR-V
+1.3), sans branchement. Le modèle de référence CPU `rect_gs::rect_list_reference` et les tests (6 ordres × 4
+choix de 3 coins, sur GPU et en harnais) vérifient la couverture complète du rectangle. Le matériel ne
+cull pas les rectangles : la variante désactive le culling. Si `geometryShader` est absent ou si la création
+échoue : message clair et repli sur le triangle simple.
+Limites RECT_LIST : un seul rectangle par triplet (`vertex_count` multiple de 3) ; un rectangle non aligné sur
+les axes (aucun angle droit à l'écran) n'est pas défini par la règle ; la profondeur/clip des sommets
 suit l'extrapolation linéaire (pas de `clip_distance`/`point_size`), les varyings du VS sont tous
 supposés `f32` (le traducteur RDNA 2 n'émet que des `vec4` flottants).
 
