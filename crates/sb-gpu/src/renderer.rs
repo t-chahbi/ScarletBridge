@@ -2324,6 +2324,31 @@ impl VulkanRenderer {
             (self.color_image, self.width, self.height, true)
         };
 
+        // Diagnostic : journalise chaque changement de source présentée (cible hors écran du
+        // titre, ou image par défaut du renderer) et de dimensions, pour comparer avec ce que
+        // `SB_DUMP_FRAME` enregistre.
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LAST_SRC: AtomicU64 = AtomicU64::new(u64::MAX);
+            let sig = (u64::from(src_is_default) << 63)
+                ^ (u64::from(src_w) << 32)
+                ^ u64::from(src_h)
+                ^ (key.rotate_left(7) & 0x7FFF_0000_0000_0000);
+            if LAST_SRC.swap(sig, Ordering::Relaxed) != sig {
+                sb_info!(
+                    "renderer",
+                    "présentation : source {} (clé {key:#x}, {src_w}x{src_h}), fenêtre {}x{}",
+                    if src_is_default {
+                        "image par défaut du renderer"
+                    } else {
+                        "cible hors écran du titre"
+                    },
+                    self.swapchain_extent.width,
+                    self.swapchain_extent.height
+                );
+            }
+        }
+
         let dev = &self.gpu.device;
         let mut need_recreate = false;
         // SAFETY: acquisition swapchain + `vkCmdBlitImage` + `queue_present`.
